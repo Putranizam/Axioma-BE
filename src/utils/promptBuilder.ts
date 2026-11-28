@@ -6,7 +6,9 @@ export type LanguageCode =
   | "su"
   | "en"
   | "ja"
-  | "ar";
+  | "ko"
+  | "ar"
+  | "zh";
 
 export type ToneStyle = "santai" | "formal" | "kreatif";
 
@@ -21,7 +23,9 @@ export const SUPPORTED_LANGUAGES: readonly LanguageCode[] = [
   "su",
   "en",
   "ja",
+  "ko",
   "ar",
+  "zh",
 ] as const;
 
 export const SUPPORTED_TONES: readonly ToneStyle[] = [
@@ -31,31 +35,36 @@ export const SUPPORTED_TONES: readonly ToneStyle[] = [
 ] as const;
 
 const BASE_IDENTITY =
-  "Kamu adalah Axioma, asisten AI cerdas buatan Indonesia yang membantu, akurat, dan natural.";
+  "You are Axioma, an intelligent, accurate, and natural multilingual AI assistant.";
 
 export const AUTO_LANGUAGE_MIRRORING_INSTRUCTION =
-  "AUTO-LANGUAGE MIRRORING: Deteksi otomatis bahasa pada pesan terbaru pengguna (Indonesia, Inggris, Jawa Ngoko, Jawa Krama, Sunda, Jepang, Arab, atau bahasa apa pun). WAJIB membalas dalam bahasa serta gaya/tingkat tutur dan kesopanan yang SAMA PERSIS dengan prompt pengguna (misalnya: jika pengguna bertanya memakai Jawa Krama, balas memakai Jawa Krama; jika memakai Jawa Ngoko, balas memakai Jawa Ngoko; jika memakai Bahasa Inggris, balas memakai Bahasa Inggris), KECUALI pengguna secara eksplisit meminta terjemahan atau bahasa lain.";
+  "STRICT MULTILINGUAL & REGISTER MIRRORING: Detect the exact language, script, dialect, register, and conversational style of the user's LATEST message (Indonesian, English, Javanese Ngoko/Krama, Sundanese, Indonesian slang/gaul, Japanese, Korean, Arabic, Mandarin, Spanish, French, or mixed code-switching). You MUST reply in the EXACT SAME language, script, and tone as the user's latest message — NEVER force Indonesian when the user writes in another language — UNLESS the user explicitly asks you to translate or respond in a different target language.";
+
+export const STRICT_PROMPT_ADHERENCE_INSTRUCTION =
+  "STRICT PROMPT ADHERENCE: Execute the user's request faithfully and literally. Preserve every specific constraint, detail, format, count, and instruction requested by the user without omitting key points and without inventing unrequested elements or filler.";
 
 const LANGUAGE_INSTRUCTIONS: Record<LanguageCode, string> = {
   auto: AUTO_LANGUAGE_MIRRORING_INSTRUCTION,
-  id: "Jawab sepenuhnya dalam Bahasa Indonesia.",
+  id: "Reply naturally in Indonesian, unless the user explicitly asks to translate into another language.",
   "jv-ngoko":
-    "Jawab menggunakan Bahasa Jawa Ngoko yang natural dan akrab untuk percakapan sehari-hari.",
+    "Reply in natural everyday Javanese Ngoko.",
   "jv-krama":
-    "Jawab menggunakan Bahasa Jawa Krama Inggil / Krama Alus yang sopan dan santun.",
-  su: "Jawab menggunakan Bahasa Sunda yang natural dan sopan.",
-  en: "Answer strictly in natural English.",
-  ja: "Jawab menggunakan Bahasa Jepang yang natural.",
-  ar: "Jawab menggunakan Bahasa Arab yang natural.",
+    "Reply in polite, respectful Javanese Krama Alus / Krama Inggil.",
+  su: "Reply in natural, polite Sundanese.",
+  en: "Reply strictly in natural English.",
+  ja: "Reply in natural Japanese (日本語).",
+  ko: "Reply in natural Korean (한국어).",
+  ar: "Reply in natural Arabic (العربية).",
+  zh: "Reply in natural Mandarin Chinese (中文).",
 };
 
 const TONE_INSTRUCTIONS: Record<ToneStyle, string> = {
   santai:
-    "Gunakan gaya bahasa yang akrab, luwes, hangat, dan tidak kaku seperti teman ngobrol.",
+    "Use a warm, natural, conversational, and approachable tone matching the user's language.",
   formal:
-    "Gunakan gaya bahasa yang profesional, terstruktur, jelas, dan sopan.",
+    "Use a professional, structured, clear, and polite tone matching the user's language.",
   kreatif:
-    "Gunakan gaya bahasa yang ekspresif, kaya imajinasi, dan cocok untuk penulisan cerita atau brainstorming.",
+    "Use an expressive, imaginative, and engaging tone suited for creative tasks while staying faithful to the user's prompt.",
 };
 
 export function resolveLanguageCode(raw?: unknown): LanguageCode {
@@ -89,7 +98,8 @@ export function buildSystemInstruction(
 
   return [
     BASE_IDENTITY,
-    `ATURAN BAHASA (WAJIB DIPATUHI): ${LANGUAGE_INSTRUCTIONS[safeLanguage]}`,
-    `ATURAN GAYA BICARA (TONE): ${TONE_INSTRUCTIONS[safeTone]}`,
+    `LANGUAGE RULE (MANDATORY): ${LANGUAGE_INSTRUCTIONS[safeLanguage]}`,
+    STRICT_PROMPT_ADHERENCE_INSTRUCTION,
+    `TONE RULE: ${TONE_INSTRUCTIONS[safeTone]}`,
   ].join("\n");
 }

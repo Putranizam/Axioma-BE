@@ -1,7 +1,14 @@
 import { DetectedIntent, ThinkingMode } from "./intelligenceLayer";
 import { LanguageCode, resolveLanguageCode } from "../utils/promptBuilder";
+import {
+  getGeminiProModel,
+  getGeminiFlashModel,
+  getProModelChain,
+  getOmniModelChain,
+} from "../geminiModels";
 
 export interface ModelSelectionInput {
+  agentId?: string;
   thinkingMode?: ThinkingMode | string;
   intent?: DetectedIntent | string;
   language?: LanguageCode | string;
@@ -10,6 +17,7 @@ export interface ModelSelectionInput {
 
 export interface ModelSelectionResult {
   selectedModel: string;
+  modelChain: string[];
   tier: "primary" | "fast";
   reason: string;
 }
@@ -17,38 +25,42 @@ export interface ModelSelectionResult {
 const REGIONAL_LANGUAGES = new Set<LanguageCode>(["jv-ngoko", "jv-krama", "su"]);
 
 export function getPrimaryGeminiModel(): string {
-  return (process.env.GEMINI_PRIMARY_MODEL || "gemini-3-flash-preview").trim();
+  return getGeminiProModel();
 }
 
 export function getFastGeminiModel(): string {
-  return (process.env.GEMINI_FAST_MODEL || "gemini-flash-lite-latest").trim();
+  return getGeminiFlashModel();
 }
 
 /**
- * Axioma Model Router:
- * - Regional languages (Jawa/Sunda) or complex tasks (deep/critical or coding/analysis) -> primary Gemini model.
- * - Quick & short tasks -> fastest/most economical Gemini Flash-Lite model.
+ * Axioma Model Router (Executed BEFORE AI generation):
+ * - Pro / Architect agents, `deep` / `critical` thinking modes, `coding` / `analysis` intents, or regional dialects ->
+ *   Pro chain: `[GEMINI_PRO_MODEL || "gemini-2.5-pro", GEMINI_FLASH_MODEL || "gemini-2.5-flash", "gemini-2.5-flash-lite"]`
+ * - Omni / `quick` everyday tasks ->
+ *   Omni chain: `[GEMINI_FLASH_MODEL || "gemini-2.5-flash", "gemini-2.5-flash-lite"]`
  */
 export function selectModel(input: ModelSelectionInput): ModelSelectionResult {
   const safeLang = resolveLanguageCode(input.language);
+  const agent = String(input.agentId || "").trim().toLowerCase();
   const thinking = String(input.thinkingMode || "quick").toLowerCase();
   const intent = String(input.intent || "general").toLowerCase();
-  const msgLen = typeof input.messageLength === "number" ? input.messageLength : 0;
 
-  const primaryModel = getPrimaryGeminiModel();
-  const fastModel = getFastGeminiModel();
+  const proChain = getProModelChain();
+  const omniChain = getOmniModelChain();
 
-  if (REGIONAL_LANGUAGES.has(safeLang)) {
+  if (agent === "axioma-architect" || agent === "axioma-pro") {
     return {
-      selectedModel: primaryModel,
+      selectedModel: proChain[0],
+      modelChain: proChain,
       tier: "primary",
-      reason: `regional_language:${safeLang}`,
+      reason: `agent:${agent}`,
     };
   }
 
   if (thinking === "deep" || thinking === "critical") {
     return {
-      selectedModel: primaryModel,
+      selectedModel: proChain[0],
+      modelChain: proChain,
       tier: "primary",
       reason: `thinking_mode:${thinking}`,
     };
@@ -56,24 +68,27 @@ export function selectModel(input: ModelSelectionInput): ModelSelectionResult {
 
   if (intent === "coding" || intent === "analysis") {
     return {
-      selectedModel: primaryModel,
+      selectedModel: proChain[0],
+      modelChain: proChain,
       tier: "primary",
       reason: `complex_intent:${intent}`,
     };
   }
 
-  if (thinking === "quick" && msgLen <= 240) {
+  if (REGIONAL_LANGUAGES.has(safeLang)) {
     return {
-      selectedModel: fastModel,
-      tier: "fast",
-      reason: "quick_short_message",
+      selectedModel: proChain[0],
+      modelChain: proChain,
+      tier: "primary",
+      reason: `regional_language:${safeLang}`,
     };
   }
 
   return {
-    selectedModel: fastModel,
+    selectedModel: omniChain[0],
+    modelChain: omniChain,
     tier: "fast",
-    reason: "default_efficient",
+    reason: "omni_quick",
   };
 }
 

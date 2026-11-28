@@ -1,3 +1,5 @@
+import { stripVisualCommandPrefix } from "./strictVisualPrompt";
+
 export type DirectMediaIntentType = "image" | "video";
 
 export interface DirectMediaIntent {
@@ -65,6 +67,12 @@ export function detectDirectMediaIntent(
 
   // Always block theory / tutorial / prompt-text requests to avoid false positives
   if (NEGATIVE_EXCLUSION_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+    return null;
+  }
+
+  // Require a concrete visual subject so subjectless prompts ("buatkan saya gambar dong") ask for clarification instead
+  const extractedSubject = stripVisualCommandPrefix(trimmed);
+  if (!extractedSubject) {
     return null;
   }
 

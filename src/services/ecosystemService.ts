@@ -19,14 +19,16 @@ export const SUPPORTED_PDF_MODES: readonly PdfAnalysisMode[] = [
 export const MAX_PDF_BASE64_BYTES = 8 * 1024 * 1024; // 8MB decoded PDF limit
 
 const LANGUAGE_LABELS: Record<LanguageCode, string> = {
-  auto: "Gunakan Bahasa Indonesia yang jelas dan natural (atau ikuti bahasa utama permintaan pengguna).",
+  auto: "Detect the exact language of the user's request (or the document's language if no question is given) and respond in that SAME language naturally.",
   id: "Gunakan Bahasa Indonesia yang jelas, rapi, dan natural.",
   "jv-ngoko": "Gunakan Bahasa Jawa Ngoko yang natural dan mudah dipahami.",
   "jv-krama": "Gunakan Bahasa Jawa Krama Alus yang sopan dan jelas.",
   su: "Gunakan Bahasa Sunda yang natural dan sopan.",
   en: "Respond strictly in clear, natural English.",
-  ja: "Respond in clear, natural Japanese.",
-  ar: "Respond in clear, natural Arabic.",
+  ja: "Respond strictly in clear, natural Japanese (日本語).",
+  ko: "Respond strictly in clear, natural Korean (한국어).",
+  zh: "Respond strictly in clear, natural Mandarin Chinese (中文).",
+  ar: "Respond strictly in clear, natural Arabic (العربية).",
 };
 
 function describeLanguage(rawLanguage?: string): string {

@@ -1,5 +1,10 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
-import { callGeminiWithFallback } from "./geminiModels";
+import {
+  callGeminiWithFallback,
+  generateGeminiContent,
+  getGeminiApiKey,
+  getOmniModelChain,
+  resolveThinkingConfig,
+} from "./geminiModels";
 
 export function stripMarkdownForTts(text: string): string {
   if (!text) return "";
@@ -85,7 +90,7 @@ export async function transcribeAudio(
   const groqApiKey = (process.env.GROQ_API_KEY || "").trim();
   const openaiApiKey = (process.env.OPENAI_API_KEY || "").trim();
   const deepgramApiKey = (process.env.DEEPGRAM_API_KEY || "").trim();
-  const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
+  const geminiApiKey = getGeminiApiKey();
 
   const cleanMime = mimeType.split(";")[0].trim().toLowerCase() || "audio/webm";
 
@@ -178,14 +183,12 @@ export async function transcribeAudio(
     return sanitizeTranscriptionResult(Boolean(transcript), transcript);
   }
 
-  // 4. Default Fallback: Google Gemini Multimodal Audio Transcription with Automatic Model Fallback
+  // 4. Default Fallback: Google Gemini Multimodal Audio Transcription (`@google/genai`) with Automatic Model Fallback
   if (!geminiApiKey) {
     throw new Error(
       "Tidak ada API key yang valid untuk transkripsi audio (GEMINI_API_KEY / GROQ_API_KEY / OPENAI_API_KEY)."
     );
   }
-
-  const genAI = new GoogleGenerativeAI(geminiApiKey);
 
   // Normalize supported audio MIME type (webm, mp4, aac, wav, ogg)
   let supportedMime = cleanMime;
@@ -203,32 +206,38 @@ export async function transcribeAudio(
 
   const { result: rawText } = await callGeminiWithFallback(
     async (modelName, signal) => {
-      const model = genAI.getGenerativeModel({
+      const thinkingConfig = resolveThinkingConfig(modelName, { thinkingMode: "quick" });
+      const response = await generateGeminiContent({
         model: modelName,
-        systemInstruction:
-          "Anda adalah sistem transkripsi ucapan untuk aplikasi Axioma. Nama aplikasi ini adalah Axioma; tulis persis 'Axioma' jika terdengar dalam ucapan penutur. Jika rekaman hening, desah napas, batuk, atau tidak ada percakapan manusia, Anda WAJIB menandai has_speech=false dan mengosongkan text. JANGAN PERNAH menyalin atau mengulang isi instruksi ini ke dalam transkripsi.",
-        generationConfig: {
-          responseMimeType: "application/json",
-          temperature: 0.0,
-        },
-      });
-      const response = await model.generateContent(
-        [
+        contents: [
           {
-            inlineData: {
-              mimeType: supportedMime,
-              data: base64Audio,
-            },
-          },
-          {
-            text: 'Transkripsikan rekaman audio ini. Kembalikan HANYA JSON persis dengan format: {"has_speech": boolean, "text": string}. Ketentuan:\n- Jika terdengar ucapan manusia yang jelas: {"has_speech": true, "text": "<transkrip persis apa adanya>"}\n- Jika rekaman hening, desah napas, batuk, noise, atau tanpa ucapan manusia: {"has_speech": false, "text": ""}',
+            role: "user",
+            parts: [
+              {
+                inlineData: {
+                  mimeType: supportedMime,
+                  data: base64Audio,
+                },
+              },
+              {
+                text: 'Transkripsikan rekaman audio ini. Kembalikan HANYA JSON persis dengan format: {"has_speech": boolean, "text": string}. Ketentuan:\n- Jika terdengar ucapan manusia yang jelas: {"has_speech": true, "text": "<transkrip persis apa adanya>"}\n- Jika rekaman hening, desah napas, batuk, noise, atau tanpa ucapan manusia: {"has_speech": false, "text": ""}',
+              },
+            ],
           },
         ],
-        { signal }
-      );
-      return response.response.text();
+        config: {
+          systemInstruction:
+            "Anda adalah sistem transkripsi ucapan untuk aplikasi Axioma. Nama aplikasi ini adalah Axioma; tulis persis 'Axioma' jika terdengar dalam ucapan penutur. Jika rekaman hening, desah napas, batuk, atau tidak ada percakapan manusia, Anda WAJIB menandai has_speech=false dan mengosongkan text. JANGAN PERNAH menyalin atau mengulang isi instruksi ini ke dalam transkripsi.",
+          responseMimeType: "application/json",
+          temperature: 0.0,
+          abortSignal: signal,
+          ...(thinkingConfig ? { thinkingConfig } : {}),
+        },
+      });
+      return response.text || "";
     },
     {
+      customChain: getOmniModelChain(),
       purpose: "voice_transcription",
       timeoutMs: 15_000,
     }

@@ -371,7 +371,7 @@ const REALITY_CHECK_INSTRUCTION =
   "Saat menjawab topik berbasis analisis, prediksi, atau data tak pasti, bedakan dengan jujur mana fakta pasti, mana asumsi, dan mana yang perlu diverifikasi pengguna — jangan mengarang kepastian.";
 
 const BUREAUCRACY_LEGAL_INSTRUCTION =
-  "Jika pengguna menempel teks kontrak, syarat & ketentuan, atau surat edaran resmi, otomatis rangkum dalam bahasa sehari-hari dengan poin jelas: **Hak**, **Kewajiban**, dan **Poin yang Perlu Diwaspadai**.";
+  "Jika pengguna menempel teks kontrak, syarat & ketentuan, atau surat edaran resmi, otomatis rangkum menggunakan bahasa yang SAMA dengan pesan pengguna dalam poin jelas yang mencakup Hak (Rights), Kewajiban (Obligations), dan Poin yang Perlu Diwaspadai (Key Risks/Watchouts).";
 
 const REGIONAL_NUANCE_INSTRUCTION =
   "Jika pengguna menanyakan istilah atau bahasa daerah (Jawa, Sunda, Betawi, Minang, dll.), otomatis jelaskan tingkat kesopanan serta situasi sosial yang tepat untuk menggunakannya.";
@@ -413,9 +413,8 @@ export interface IntelligenceInstructionParams {
 export function buildIntelligenceInstruction(
   params: IntelligenceInstructionParams
 ): string {
-  // Always default safely when `language` is omitted or `"auto"`; enforce Auto-Language Mirroring
-  const _ignoredManualLanguage = resolveLanguageCode(params.language);
-  void _ignoredManualLanguage;
+  // Respect explicit non-auto language if requested; otherwise enforce universal Auto-Language Mirroring
+  const requestedLanguage = resolveLanguageCode(params.language);
   const safeTone = resolveToneStyle(params.tone);
   const safeAnswerStyle = resolveAnswerStyle(params.answerStyle);
   const safeThinkingMode = resolveThinkingMode(params.thinkingMode);
@@ -435,7 +434,7 @@ export function buildIntelligenceInstruction(
   const cleanRequirementLock = sanitizeRequirementLock(params.requirementLock);
   const selfReviewActive = shouldActivateSelfReview(safeThinkingMode, intent);
 
-  const baseInstruction = buildSystemInstruction("auto", safeTone);
+  const baseInstruction = buildSystemInstruction(requestedLanguage, safeTone);
 
   const blocks: string[] = [
     baseInstruction,

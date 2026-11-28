@@ -1,22 +1,135 @@
 /**
- * Centralized Gemini Model Fallback Chain & Execution Engine for Axioma
+ * Centralized Google Gen AI (`@google/genai`) Configuration, Model Chains,
+ * Dynamic Thinking Budget, & Fallback Execution Engine for Axioma.
  *
- * Supports:
- * - Environment variable override: GEMINI_MODEL_CHAIN="model1,model2,model3"
- * - In-memory cooldown tracking for 429 (quota), 404 (deprecated/not found), 500, 503, timeouts
- * - Unified callGeminiWithFallback helper for chat, voice transcription, and title generation
+ * - Strictly uses official production Gemini model IDs (zero fictional model names).
+ * - Compatible with both `AQ.` and `AIza` Google AI Studio / Express Mode auth keys via `x-goog-api-key`.
+ * - Never logs full API keys (masks as `first4...last4`).
  */
 
-export const DEFAULT_MODEL_CHAIN: readonly string[] = [
-  "gemini-flash-lite-latest",
-  "gemini-3.6-flash",
-  "gemini-3.1-flash-lite",
-  "gemini-3.5-flash-lite",
-  "gemini-3-flash-preview",
-  "gemini-3.5-flash",
-  "gemini-3.7-flash",
-  "gemini-3.8-flash",
-];
+import {
+  GoogleGenAI,
+  type Content,
+  type ContentListUnion,
+  type GenerateContentConfig,
+  type GenerateContentResponse,
+  type Part,
+  type ThinkingConfig,
+} from "@google/genai";
+
+export type { Content, ContentListUnion, GenerateContentConfig, GenerateContentResponse, Part, ThinkingConfig };
+
+/**
+ * Safely reads and trims `process.env.GEMINI_API_KEY` (stripping accidental whitespace/newlines/wrapping quotes).
+ * Never falls back to any hardcoded key.
+ */
+export function getGeminiApiKey(): string {
+  return (process.env.GEMINI_API_KEY || "")
+    .trim()
+    .replace(/^['"]+|['"]+$/g, "")
+    .trim();
+}
+
+/**
+ * Masks an API key for safe diagnostic logging (e.g., `AQ.A...slnQ`), NEVER exposing the full secret.
+ */
+export function maskApiKeyForLog(rawKey?: string): string {
+  const key = (rawKey ?? getGeminiApiKey()).trim();
+  if (!key) return "MISSING";
+  if (key.length <= 8) return "PRESENT (<=8 chars)";
+  return `${key.slice(0, 4)}...${key.slice(-4)}`;
+}
+
+/**
+ * Scrubs any accidental API keys / auth tokens from error strings before logging or exposing `debugReason` in dev mode.
+ */
+export function sanitizeGeminiErrorMessage(rawMessage: unknown): string {
+  const raw =
+    typeof rawMessage === "string"
+      ? rawMessage
+      : rawMessage instanceof Error
+      ? rawMessage.message
+      : String(rawMessage ?? "");
+  if (!raw) return "";
+  const activeKey = getGeminiApiKey();
+  let cleaned = raw;
+  if (activeKey && activeKey.length > 6) {
+    cleaned = cleaned.split(activeKey).join("[REDACTED_KEY]");
+  }
+  return cleaned
+    .replace(/AQ\.[A-Za-z0-9_.-]{8,}/g, "[REDACTED_AQ_KEY]")
+    .replace(/AIza[A-Za-z0-9_-]{12,}/g, "[REDACTED_AIZA_KEY]")
+    .replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]")
+    .replace(/(Bearer\s+)[A-Za-z0-9_.-]{12,}/gi, "$1[REDACTED]");
+}
+
+export function getGeminiProModel(): string {
+  return (
+    process.env.GEMINI_PRO_MODEL ||
+    process.env.GEMINI_PRIMARY_MODEL ||
+    "gemini-2.5-pro"
+  ).trim();
+}
+
+export function getGeminiFlashModel(): string {
+  return (process.env.GEMINI_FLASH_MODEL || "gemini-2.5-flash").trim();
+}
+
+export function getGeminiFlashLiteModel(): string {
+  return (
+    process.env.GEMINI_FLASH_LITE_MODEL ||
+    process.env.GEMINI_FAST_MODEL ||
+    "gemini-2.5-flash-lite"
+  ).trim();
+}
+
+function dedupeModels(models: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of models) {
+    const clean = (raw || "").trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+/**
+ * Official Pro / Architect / `deep` & `critical` model fallback chain:
+ * Starts with configured Pro & Flash (`gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite`),
+ * plus active Gemini 3 fallback models (`gemini-3-flash-preview`, `gemini-3.5-flash-lite`, `gemini-flash-lite-latest`)
+ * for newer Google AI Studio `AQ.` accounts where 2.5 models return 404.
+ */
+export function getProModelChain(): string[] {
+  return dedupeModels([
+    getGeminiProModel(),
+    getGeminiFlashModel(),
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+  ]);
+}
+
+/**
+ * Official Omni / `quick` model fallback chain:
+ * Always includes `"gemini-2.5-flash"` and `"gemini-2.5-flash-lite"`, followed by active Gemini 3 Flash fallbacks.
+ */
+export function getOmniModelChain(): string[] {
+  return dedupeModels([
+    getGeminiFlashModel(),
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+  ]);
+}
+
+export const DEFAULT_MODEL_CHAIN: readonly string[] = getOmniModelChain();
 
 // Cooldown durations
 export const COOLDOWN_DURATIONS = {
@@ -27,53 +140,363 @@ export const COOLDOWN_DURATIONS = {
   TIMEOUT: 60_000, // 1 minute for timeouts
 } as const;
 
-// In-memory model cooldown map: modelName -> timestamp until cooldown expires
+// In-memory model cooldown maps:
+// - `modelCooldownUntil`: transient 429 / 5xx / timeout + 404 cooldown timestamps
+// - `model404Until`: tracks 404 / deprecated models separately so transient cooldowns NEVER put dead 404 models ahead of live models or deadlock the chain
 export const modelCooldownUntil = new Map<string, number>();
+export const model404Until = new Map<string, number>();
+
+export function recordModel404Cooldown(modelName: string): void {
+  const expiresAt = Date.now() + COOLDOWN_DURATIONS.NOT_FOUND_404;
+  model404Until.set(modelName, expiresAt);
+  modelCooldownUntil.set(modelName, expiresAt);
+}
+
+/**
+ * Orders `activeChain` safely so `cooledDownModels` never blocks all models in memory:
+ * 1. Healthy models (not in any cooldown) run first.
+ * 2. Transiently cooled-down models (429 / 5xx / timeout — NOT 404) come next; if zero healthy models exist,
+ *    transient cooldowns are cleared immediately so requests are never stuck in memory-induced `"busy"`.
+ * 3. Models that returned 404 (`model404Until`) are skipped when non-404 models exist, and only tried last if every model in the chain 404'd.
+ */
+export function resolveOrderedModelChain(activeChain: readonly string[]): string[] {
+  const deduped = dedupeModels([...activeChain]);
+  const now = Date.now();
+
+  const non404Models = deduped.filter((m) => (model404Until.get(m) || 0) <= now);
+  const known404Models = deduped.filter((m) => (model404Until.get(m) || 0) > now);
+
+  if (non404Models.length === 0) {
+    // Every model was marked 404; clear cooldowns and retry fresh rather than permanently blocking in memory
+    for (const m of deduped) {
+      model404Until.delete(m);
+      modelCooldownUntil.delete(m);
+    }
+    return deduped;
+  }
+
+  const healthyModels = non404Models.filter((m) => (modelCooldownUntil.get(m) || 0) <= now);
+  const transientCooledModels = non404Models.filter((m) => (modelCooldownUntil.get(m) || 0) > now);
+
+  if (healthyModels.length === 0 && transientCooledModels.length > 0) {
+    // Prevent transient cooldowns from blocking all working models
+    for (const m of transientCooledModels) {
+      modelCooldownUntil.delete(m);
+    }
+    return [...transientCooledModels];
+  }
+
+  return [...healthyModels, ...transientCooledModels];
+}
 
 /**
  * Returns the effective model chain.
- * Can be overridden globally via process.env.GEMINI_MODEL_CHAIN
- * or per-call via customChain.
+ * Can be overridden per-call via `customChain` or globally via `GEMINI_MODEL_CHAIN`.
  */
 export function getModelChain(customChain?: readonly string[]): string[] {
   if (customChain && customChain.length > 0) {
-    return [...customChain];
+    return dedupeModels([...customChain]);
   }
   const envChain = (process.env.GEMINI_MODEL_CHAIN || "").trim();
   if (envChain) {
-    const parsed = envChain
-      .split(",")
-      .map((m) => m.trim())
-      .filter(Boolean);
+    const parsed = dedupeModels(envChain.split(","));
     if (parsed.length > 0) return parsed;
   }
-  return [...DEFAULT_MODEL_CHAIN];
+  return getOmniModelChain();
 }
 
 export const MODEL_CHAIN: string[] = getModelChain();
 
 /**
+ * Computes the dynamic `thinkingConfig` for a given official Gemini 2.5 model:
+ * - `0` ONLY for Flash / Flash-Lite models in `quick` (or utility) mode.
+ * - `4096` for `deep` mode.
+ * - `8192` for `critical` mode or `axioma-architect`.
+ * - NEVER sends `thinkingBudget: 0` to `gemini-2.5-pro` (which strictly requires thinking mode; uses `-1` automatic when in `quick` mode).
+ */
+export function resolveThinkingConfig(
+  modelName: string,
+  options?: {
+    thinkingMode?: "quick" | "deep" | "critical" | string;
+    agentId?: string;
+  }
+): ThinkingConfig | undefined {
+  const lowerModel = (modelName || "").trim().toLowerCase();
+  // Flash-Lite variants (e.g. `gemini-3.5-flash-lite`) may reject `thinkingConfig` with HTTP 400;
+  // omit `thinkingConfig` in quick mode on `-lite` models, and only attach on full Pro/Flash/Thinking models.
+  const isLiteModel = lowerModel.includes("lite");
+  const isProModel = lowerModel.includes("pro");
+  const supportsThinking =
+    isProModel ||
+    lowerModel.includes("2.5-flash") ||
+    lowerModel === "gemini-3-flash-preview" ||
+    lowerModel.includes("thinking");
+
+  if (!supportsThinking) {
+    return undefined;
+  }
+
+  const mode = String(options?.thinkingMode || "quick").trim().toLowerCase();
+  const agent = String(options?.agentId || "").trim().toLowerCase();
+
+  if (mode === "critical" || agent === "axioma-architect") {
+    return isLiteModel ? undefined : { thinkingBudget: 8192 };
+  }
+
+  if (mode === "deep") {
+    return isLiteModel ? undefined : { thinkingBudget: 4096 };
+  }
+
+  // `quick` or background utility mode:
+  // NEVER pass `thinkingBudget: 0` to `gemini-2.5-pro` (Google API rejects 0 on 2.5-pro with 400).
+  if (isProModel) {
+    return { thinkingBudget: -1 };
+  }
+
+  return isLiteModel ? undefined : { thinkingBudget: 0 };
+}
+
+let cachedStandardClient: GoogleGenAI | null = null;
+let cachedEnterpriseClient: GoogleGenAI | null = null;
+let cachedClientKey = "";
+let autoDetectedEnterpriseMode: boolean | null = null;
+
+function isExplicitEnterpriseEnv(): boolean {
+  const v = (
+    process.env.GEMINI_ENTERPRISE ||
+    process.env.GEMINI_VERTEXAI ||
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  return v === "true" || v === "1";
+}
+
+/**
+ * Returns an initialized official `@google/genai` client configured with `x-goog-api-key`.
+ */
+export function getGoogleGenAIClient(options?: { enterprise?: boolean }): GoogleGenAI {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    throw new Error("Missing GEMINI_API_KEY environment variable.");
+  }
+
+  if (cachedClientKey !== apiKey) {
+    cachedClientKey = apiKey;
+    cachedStandardClient = null;
+    cachedEnterpriseClient = null;
+    autoDetectedEnterpriseMode = null;
+  }
+
+  const useEnterprise =
+    options?.enterprise ??
+    (isExplicitEnterpriseEnv() || autoDetectedEnterpriseMode === true);
+
+  if (useEnterprise) {
+    if (!cachedEnterpriseClient) {
+      cachedEnterpriseClient = new GoogleGenAI({
+        apiKey,
+        enterprise: true,
+      });
+    }
+    return cachedEnterpriseClient;
+  }
+
+  if (!cachedStandardClient) {
+    cachedStandardClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        apiVersion: "v1beta",
+        headers: {
+          "x-goog-api-key": apiKey,
+        },
+      },
+    });
+  }
+  return cachedStandardClient;
+}
+
+/**
+ * Checks whether an HTTP 400 error was triggered by an unsupported `thinkingConfig` / `thinkingBudget` parameter
+ * so the caller can immediately retry the exact same model without `thinkingConfig`.
+ */
+export function isThinkingConfig400Error(
+  err: any,
+  config?: GenerateContentConfig
+): boolean {
+  if (!config?.thinkingConfig) return false;
+  const rawStatus = err?.status ?? err?.statusCode;
+  const status = typeof rawStatus === "number" ? rawStatus : undefined;
+  const detailsStr = err?.errorDetails ? JSON.stringify(err.errorDetails) : "";
+  const msg = `${String(err?.message || err || "")} ${detailsStr}`.toLowerCase();
+  const is400 =
+    status === 400 ||
+    msg.includes('"code":400') ||
+    msg.includes('"code": 400') ||
+    msg.includes("invalid_argument");
+  if (!is400) return false;
+  return (
+    msg.includes("thinkingconfig") ||
+    msg.includes("thinking_config") ||
+    msg.includes("thinkingbudget") ||
+    msg.includes("thinking_budget") ||
+    msg.includes("thinking") ||
+    msg.includes("budget") ||
+    msg.includes("invalid argument")
+  );
+}
+
+function stripThinkingConfig(config?: GenerateContentConfig): GenerateContentConfig | undefined {
+  if (!config) return undefined;
+  const { thinkingConfig: _removed, ...rest } = config;
+  return rest;
+}
+
+function isAqAuthEndpointMismatch(err: any): boolean {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey.startsWith("AQ.") || isExplicitEnterpriseEnv() || autoDetectedEnterpriseMode !== null) {
+    return false;
+  }
+  const status = typeof err?.status === "number" ? err.status : undefined;
+  const msg = String(err?.message || err || "");
+  return (
+    status === 401 ||
+    msg.includes("ACCESS_TOKEN_TYPE_UNSUPPORTED") ||
+    msg.includes("UNAUTHENTICATED")
+  );
+}
+
+/**
+ * Logs safe startup diagnostics (masked key status + configured official model chains).
+ * NEVER prints the full API key.
+ */
+export function logGeminiStartupDiagnostics(): void {
+  const key = getGeminiApiKey();
+  const masked = maskApiKeyForLog(key);
+  const keyFormat = !key
+    ? "none"
+    : key.startsWith("AQ.")
+    ? "AQ. (Google AI Studio / Cloud Auth Key)"
+    : key.startsWith("AIza")
+    ? "AIza (Google AI Studio Key)"
+    : "custom";
+
+  console.log(
+    `[GeminiConfig] Startup Check -> GEMINI_API_KEY: ${
+      key ? `PRESENT (${masked}, format=${keyFormat})` : "MISSING"
+    } | Pro Chain: [${getProModelChain().join(" -> ")}] | Omni Chain: [${getOmniModelChain().join(
+      " -> "
+    )}]`
+  );
+}
+
+/**
+ * Executes a non-streaming `models.generateContent` call via `@google/genai`,
+ * logging `[GeminiConfig] Active model:` on every invocation.
+ */
+export async function generateGeminiContent(params: {
+  model: string;
+  contents: ContentListUnion;
+  config?: GenerateContentConfig;
+}): Promise<GenerateContentResponse> {
+  const modelName = params.model.trim();
+  console.log("[GeminiConfig] Active model:", modelName);
+
+  try {
+    const client = getGoogleGenAIClient();
+    return await client.models.generateContent({
+      model: modelName,
+      contents: params.contents,
+      config: params.config,
+    });
+  } catch (err: any) {
+    // If model failed with 400 due to `thinkingConfig` / `thinkingBudget`, retry the SAME model without `thinkingConfig`
+    if (isThinkingConfig400Error(err, params.config)) {
+      console.warn(
+        `[GeminiConfig] Model "${modelName}" rejected thinkingConfig with 400; retrying without thinkingConfig...`
+      );
+      const client = getGoogleGenAIClient();
+      return await client.models.generateContent({
+        model: modelName,
+        contents: params.contents,
+        config: stripThinkingConfig(params.config),
+      });
+    }
+    if (isAqAuthEndpointMismatch(err)) {
+      const enterpriseClient = getGoogleGenAIClient({ enterprise: true });
+      const res = await enterpriseClient.models.generateContent({
+        model: modelName,
+        contents: params.contents,
+        config: params.config,
+      });
+      autoDetectedEnterpriseMode = true;
+      return res;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Executes a streaming `models.generateContentStream` call via `@google/genai`,
+ * logging `[GeminiConfig] Active model:` on every invocation and auto-retrying without `thinkingConfig` on 400.
+ */
+export async function generateGeminiContentStream(params: {
+  model: string;
+  contents: ContentListUnion;
+  config?: GenerateContentConfig;
+}): Promise<AsyncGenerator<GenerateContentResponse>> {
+  const modelName = params.model.trim();
+  console.log("[GeminiConfig] Active model:", modelName);
+
+  try {
+    const client = getGoogleGenAIClient();
+    return await client.models.generateContentStream({
+      model: modelName,
+      contents: params.contents,
+      config: params.config,
+    });
+  } catch (err: any) {
+    if (isThinkingConfig400Error(err, params.config)) {
+      console.warn(
+        `[GeminiConfig] Model "${modelName}" rejected thinkingConfig with 400; retrying stream without thinkingConfig...`
+      );
+      const client = getGoogleGenAIClient();
+      return await client.models.generateContentStream({
+        model: modelName,
+        contents: params.contents,
+        config: stripThinkingConfig(params.config),
+      });
+    }
+    if (isAqAuthEndpointMismatch(err)) {
+      const enterpriseClient = getGoogleGenAIClient({ enterprise: true });
+      const stream = await enterpriseClient.models.generateContentStream({
+        model: modelName,
+        contents: params.contents,
+        config: params.config,
+      });
+      autoDetectedEnterpriseMode = true;
+      return stream;
+    }
+    throw err;
+  }
+}
+
+/**
  * Determines whether an error from Google Gemini is eligible for model fallback.
- * Covers:
- * - 404: Model not found / deprecated
- * - 429: Rate limit / quota exhausted
- * - 500: Internal server error
- * - 502: Bad gateway
- * - 503: Service unavailable / high demand / overloaded
- * - 504: Gateway timeout
- * - Network timeouts, connection resets, aborted requests
  */
 export function isRetryableGeminiError(err: any): boolean {
   if (!err) return false;
   const status = typeof err?.status === "number" ? err.status : undefined;
-  if (status === 400) return false;
-  if (status !== undefined && [404, 429, 500, 502, 503, 504].includes(status)) {
+  if (status === 400 || status === 401) return false;
+  if (status !== undefined && [403, 404, 429, 500, 502, 503, 504].includes(status)) {
     return true;
   }
 
   const message = String(err?.message || err || "").toLowerCase();
   if (
-    message.includes("400") ||
+    message.includes("api key not valid") ||
+    message.includes("access_token_type_unsupported") ||
+    message.includes("unauthenticated") ||
     message.includes("invalid argument") ||
     message.includes("bad request") ||
     message.includes("unsupported mime") ||
@@ -83,6 +506,8 @@ export function isRetryableGeminiError(err: any): boolean {
   }
 
   const retryableKeywords = [
+    "403",
+    "permission_denied",
     "404",
     "not found",
     "is not supported",
@@ -143,6 +568,7 @@ export function isZeroQuotaError(err: any): boolean {
 
 export function clearModelCooldown(modelName: string): void {
   modelCooldownUntil.delete(modelName);
+  model404Until.delete(modelName);
 }
 
 export function setModelCooldown(modelName: string, durationMs: number): void {
@@ -174,20 +600,14 @@ export interface FallbackResult<T> {
 }
 
 /**
- * Executes a Gemini request function with automatic fallback across the model chain.
- * Tries each model in order, skipping or deprioritizing models currently in cooldown.
+ * Executes a Gemini request function with automatic fallback across the official model chain.
  */
 export async function callGeminiWithFallback<T>(
   requestFn: (modelName: string, signal?: AbortSignal) => Promise<T>,
   options: FallbackOptions = {}
 ): Promise<FallbackResult<T>> {
   const chain = getModelChain(options.customChain);
-  const now = Date.now();
-
-  // Prioritize models that are not in cooldown
-  const availableModels = chain.filter((m) => (modelCooldownUntil.get(m) || 0) <= now);
-  const coolingModels = chain.filter((m) => (modelCooldownUntil.get(m) || 0) > now);
-  const orderedModels = availableModels.length > 0 ? [...availableModels, ...coolingModels] : [...chain];
+  const orderedModels = resolveOrderedModelChain(chain);
 
   const attempts: FallbackAttemptLog[] = [];
   let lastError: any = null;
@@ -255,16 +675,23 @@ export async function callGeminiWithFallback<T>(
       fallbackOverheadMs += elapsed;
       lastError = err;
 
-      const isTimedOut = didTimeout || (controller.signal.aborted && options.abortSignal && !options.abortSignal.aborted);
+      const isTimedOut =
+        didTimeout ||
+        (controller.signal.aborted && options.abortSignal && !options.abortSignal.aborted);
       const status = typeof err?.status === "number" ? err.status : undefined;
       const errMsg = String(err?.message || err);
       const errMsgLower = errMsg.toLowerCase();
 
       let statusLabel: FallbackAttemptLog["status"] = "error";
 
-      if (status === 404 || errMsgLower.includes("not found") || errMsgLower.includes("is not supported") || errMsgLower.includes("no longer available")) {
+      if (
+        status === 404 ||
+        errMsgLower.includes("not found") ||
+        errMsgLower.includes("is not supported") ||
+        errMsgLower.includes("no longer available")
+      ) {
         statusLabel = "404_not_found";
-        setModelCooldown(modelName, COOLDOWN_DURATIONS.NOT_FOUND_404);
+        recordModel404Cooldown(modelName);
       } else if (isZeroQuotaError(err)) {
         statusLabel = "429_quota";
         setModelCooldown(modelName, COOLDOWN_DURATIONS.DAILY_QUOTA_ZERO);
@@ -274,9 +701,8 @@ export async function callGeminiWithFallback<T>(
       } else if (isTimedOut || errMsgLower.includes("timeout")) {
         statusLabel = "timeout";
         setModelCooldown(modelName, COOLDOWN_DURATIONS.TIMEOUT);
-      } else if (status === 400 || !isRetryableGeminiError(err)) {
+      } else if (status === 400 || status === 401 || !isRetryableGeminiError(err)) {
         statusLabel = "error";
-        // Do not set model cooldown for 400 or non-retryable client errors
       } else {
         setModelCooldown(modelName, COOLDOWN_DURATIONS.SERVER_ERROR_5XX);
       }
@@ -285,11 +711,18 @@ export async function callGeminiWithFallback<T>(
         model: modelName,
         status: statusLabel,
         elapsedMs: elapsed,
-        error: errMsg,
+        error: sanitizeGeminiErrorMessage(errMsg),
+      });
+
+      console.error("[GeminiAttemptError]", {
+        modelName,
+        status: err?.status ?? err?.statusCode,
+        message: sanitizeGeminiErrorMessage(err?.message),
+        details: err?.errorDetails,
       });
 
       console.warn(
-        `[Gemini Fallback] (${options.purpose || "request"}) attempt ${attemptNum}/${orderedModels.length} with model "${modelName}" failed after ${elapsed}ms (${statusLabel}, status=${status ?? "n/a"}): ${errMsg}. Trying next model...`
+        `[Gemini Fallback] (${options.purpose || "request"}) attempt ${attemptNum}/${orderedModels.length} with model "${modelName}" failed after ${elapsed}ms (${statusLabel}, status=${status ?? "n/a"}): ${errMsg.slice(0, 240)}.`
       );
 
       options.onModelFailure?.(modelName, err, attemptNum, elapsed);
@@ -305,7 +738,6 @@ export async function callGeminiWithFallback<T>(
     }
   }
 
-  // All models failed
   const failedSummary = attempts.map((a) => `${a.model} (${a.status})`).join(", ");
   const finalError = new Error(
     `Semua model Gemini dalam fallback chain (${failedSummary}) gagal dipanggil: ${lastError?.message || lastError || "Unknown error"}`
@@ -314,4 +746,3 @@ export async function callGeminiWithFallback<T>(
   (finalError as any).lastError = lastError;
   throw finalError;
 }
-

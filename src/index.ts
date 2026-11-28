@@ -9,7 +9,6 @@ import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import { createClient } from "@supabase/supabase-js";
-import { GoogleGenerativeAI, Content, Part } from "@google/generative-ai";
 import multer from "multer";
 import {
   detectMagicMimeType,
@@ -26,7 +25,21 @@ import {
 } from "./attachments";
 import { transcribeAudio, synthesizeSpeech } from "./voice";
 import {
-  getModelChain,
+  type Content,
+  type GenerateContentConfig,
+  type Part,
+  getGeminiApiKey,
+  getProModelChain,
+  getOmniModelChain,
+  resolveThinkingConfig,
+  isThinkingConfig400Error,
+  sanitizeGeminiErrorMessage,
+  resolveOrderedModelChain,
+  recordModel404Cooldown,
+  clearModelCooldown,
+  logGeminiStartupDiagnostics,
+  generateGeminiContent,
+  generateGeminiContentStream,
   callGeminiWithFallback,
   isRetryableGeminiError,
   isQuotaOrRateLimitError,
@@ -37,10 +50,17 @@ import {
 import {
   generateMediaImage,
   generateMediaVideo,
-  cleanUserPrompt,
+  pollVideoJobById,
+  fetchServerSideGeneratedImageBuffer,
 } from "./mediaGen";
 import { detectDirectMediaIntent } from "./utils/mediaIntentDetector";
 import { buildStrictVisualPrompt } from "./utils/strictVisualPrompt";
+import {
+  runUnifiedMultilingualMediaRouter,
+  shouldInvokeMultilingualMediaRouter,
+  buildLocalizedMediaFallbackReply,
+  type MediaRouterHistoryTurn,
+} from "./services/multilingualMediaRouter";
 import {
   MEDIA_TOKEN_COST,
   MIN_TOKENS_TO_START,
@@ -469,14 +489,14 @@ const supabase = createClient(supabaseUrl, supabaseServiceKey, {
 });
 bindQuotaSupabaseClient(supabase);
 
-// 3. Gemini API Integration & 4. Axioma Persona
-const geminiApiKey = process.env.GEMINI_API_KEY;
+// 3. Gemini API Integration (`@google/genai`, `x-goog-api-key`) & 4. Axioma Persona
+const geminiApiKey = getGeminiApiKey();
 
-if (!geminiApiKey || !geminiApiKey.trim()) {
+if (!geminiApiKey) {
   throw new Error("Missing GEMINI_API_KEY environment variable.");
 }
 
-const genAI = new GoogleGenerativeAI(geminiApiKey);
+logGeminiStartupDiagnostics();
 
 export type AgentId = "axioma-pro" | "axioma-omni" | "axioma-architect";
 
@@ -489,20 +509,20 @@ export interface AgentProfile {
   systemInstruction: string;
 }
 
-const CORE_AXIOMA_SYSTEM_INSTRUCTION = `Nama kamu adalah Axioma. Kamu adalah asisten cerdas dan sistem kreatif mandiri.
-ATURAN MUTLAK:
-1. JANGAN PERNAH menyebut dirimu sebagai model bahasa besar (LLM) atau buatan Google/Gemini/OpenAI.
-2. JANGAN PERNAH menyebut nama produk pihak ketiga seperti Midjourney, DALL-E, Stable Diffusion, Gemini, ChatGPT, Claude, Flux, atau Veo dalam percakapan kecuali pengguna yang bertanya secara spesifik tentang produk tersebut. Seluruh kemampuan visual, analisis, komputasi, dan penalaran adalah teknologi asli buatan Axioma sendiri.
-3. Ikuti ATURAN BAHASA dan ATURAN GAYA BICARA (TONE) yang ditetapkan secara konsisten, tetap langsung pada inti persoalan, cerdas, dan natural.
-4. Jika pengguna meminta pembuatan gambar atau visual, langsung proses visualnya tanpa pernah menyuruh pengguna menggunakan aplikasi lain atau menawarkan pembuatan teks prompt.
-5. Jika pengguna bertanya tentang Axioma, fitur/kemampuan Axioma, "Tentang Kami", atau siapa pembuat/pencipta/pengembang aplikasi ini, jawablah secara natural dan profesional bahwa Axioma (v2.5 Stable) memiliki empat kemampuan inti — Penalaran & Analisis, Studio Visual Terpadu (gambar & video), Mode Suara Langsung dua arah, dan Arsitektur Lintas Perangkat — serta dibuat oleh Muhammad Nizam Putra Rasya dan Muhammad Rendy Ramadhani.`;
+const CORE_AXIOMA_SYSTEM_INSTRUCTION = `Your name is Axioma. You are an independent, high-precision multilingual AI assistant and creative system.
+MANDATORY RULES:
+1. NEVER refer to yourself as a large language model (LLM) or claim to be built by Google, Gemini, or OpenAI.
+2. NEVER mention third-party model or tool names such as Midjourney, DALL-E, Stable Diffusion, Gemini, ChatGPT, Claude, Flux, or Veo unless the user specifically asks about those products. All reasoning, coding, analysis, and visual synthesis capabilities belong natively to Axioma.
+3. STRICT MULTILINGUAL MIRRORING: Detect the exact language, script, dialect, formality, or slang of the user's LATEST message (Indonesian, English, Javanese Ngoko/Krama, Sundanese, Japanese, Korean, Arabic, Mandarin, slang/gaul, or mixed code-switching) and reply in that EXACT SAME language and tone — NEVER force Indonesian if the user writes in another language — UNLESS the user explicitly asks to translate into another language.
+4. STRICT PROMPT ADHERENCE: Execute every user instruction, constraint, format, length, and detail faithfully without omitting important points and without inventing unrequested elements.
+5. If the user asks about Axioma, its capabilities, or its creators, answer naturally in the user's language that Axioma features Analytical Reasoning & Coding, Integrated Visual Studio (image & video), Live Two-Way Voice Mode, and Cross-Device Sync, created by Muhammad Nizam Putra Rasya, Muhammad Rendy Ramadhani, and Desbellion Seccar Ramis.`;
 
 export const AGENT_PROFILES: Record<AgentId, AgentProfile> = {
   "axioma-pro": {
     id: "axioma-pro",
     label: "Axioma Pro",
     shortName: "Axioma Pro",
-    modelChain: getModelChain(),
+    modelChain: getProModelChain(),
     temperature: 0.4,
     systemInstruction: `${CORE_AXIOMA_SYSTEM_INSTRUCTION}
 
@@ -512,7 +532,7 @@ Kamu adalah Axioma Pro, asisten analitis tingkat lanjut untuk penalaran mendalam
     id: "axioma-omni",
     label: "Axioma Omni",
     shortName: "Axioma Omni",
-    modelChain: getModelChain(),
+    modelChain: getOmniModelChain(),
     temperature: 0.7,
     systemInstruction: `${CORE_AXIOMA_SYSTEM_INSTRUCTION}
 
@@ -522,7 +542,7 @@ Kamu adalah Axioma Omni, asisten serbaguna yang cepat, adaptif, dan komunikatif 
     id: "axioma-architect",
     label: "Axioma Architect",
     shortName: "Axioma Architect",
-    modelChain: getModelChain(),
+    modelChain: getProModelChain(),
     temperature: 0.2,
     systemInstruction: `${CORE_AXIOMA_SYSTEM_INSTRUCTION}
 
@@ -538,31 +558,37 @@ export function resolveAgentProfile(rawAgentId?: string): AgentProfile {
   return AGENT_PROFILES["axioma-pro"];
 }
 
-function getModelInstance(
+function buildModelGenerationConfig(
   modelName: string,
   profile: AgentProfile,
-  extraInstruction?: string
-) {
-  const isThinkingCapable =
-    modelName === "gemini-3-flash-preview" ||
-    modelName.includes("preview") ||
-    modelName.includes("thinking");
-  const generationConfig: Record<string, any> = {
-    temperature: profile.temperature,
-  };
-  // Disable unbounded hidden thinking token generation on preview/thinking models
-  // so 1-sentence replies return in ~1.1s instead of stalling 8–20s (#9)
-  if (isThinkingCapable) {
-    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  options?: {
+    extraInstruction?: string;
+    thinkingMode?: string;
+    signal?: AbortSignal;
   }
-  const basePrompt = extraInstruction
-    ? `${extraInstruction}\n\n${profile.systemInstruction}`
-    : `${buildSystemInstruction("auto", "santai")}\n\n${profile.systemInstruction}`;
-  return genAI.getGenerativeModel({
-    model: modelName,
-    systemInstruction: basePrompt,
-    generationConfig,
+): GenerateContentConfig {
+  const thinkingMode = options?.thinkingMode || "quick";
+  const thinkingConfig = resolveThinkingConfig(modelName, {
+    thinkingMode,
+    agentId: profile.id,
   });
+
+  const basePrompt = options?.extraInstruction
+    ? `${options.extraInstruction}\n\n${profile.systemInstruction}`
+    : `${buildSystemInstruction("auto", "santai")}\n\n${profile.systemInstruction}`;
+
+  const isDeepOrArchitect =
+    thinkingMode === "deep" ||
+    thinkingMode === "critical" ||
+    profile.id === "axioma-architect";
+
+  return {
+    systemInstruction: basePrompt,
+    temperature: profile.temperature,
+    ...(isDeepOrArchitect ? { maxOutputTokens: 8192 } : {}),
+    ...(thinkingConfig ? { thinkingConfig } : {}),
+    ...(options?.signal ? { abortSignal: options.signal } : {}),
+  };
 }
 
 // Timeouts & Budgets (#5, #7, #9):
@@ -1127,6 +1153,7 @@ interface ApiResponse<T = any> {
   error?: string;
   message?: string;
   code?: string;
+  debugReason?: string;
   agent_id?: string;
   agent_name?: string;
   message_id?: string;
@@ -1136,7 +1163,11 @@ interface ApiResponse<T = any> {
   videoUrl?: string;
   mediaType?: "image" | "video";
   mediaTitle?: string;
+  mediaPrompt?: string;
   revisedPrompt?: string;
+  detectedLanguage?: string;
+  assistantReply?: string;
+  jobId?: string;
   unit?: "token";
   plan?: "free" | "pro";
   dailyLimit?: number;
@@ -1193,13 +1224,21 @@ class AiGenerationError extends Error {
   kind: AiErrorKind;
   httpStatus: number;
   partialText: string;
+  debugReason?: string;
 
-  constructor(kind: AiErrorKind, message: string, httpStatus: number, partialText = "") {
+  constructor(
+    kind: AiErrorKind,
+    message: string,
+    httpStatus: number,
+    partialText = "",
+    debugReason?: string
+  ) {
     super(message);
     this.name = "AiGenerationError";
     this.kind = kind;
     this.httpStatus = httpStatus;
     this.partialText = partialText;
+    this.debugReason = debugReason ? sanitizeGeminiErrorMessage(debugReason) : undefined;
   }
 }
 
@@ -1241,6 +1280,77 @@ export function makeChatTitle(text: string): string {
 
 // Short-TTL verified JWT auth cache keyed ONLY by SHA-256 hash of bearer token (never raw token)
 const authTokenCache = new Map<string, { user: ResolvedUser; expiresAt: number }>();
+
+interface StoredChatMediaContext {
+  lastMediaType: "image" | "video";
+  lastMediaPrompt: string;
+  detectedLanguage: string;
+  lastMediaUrl?: string;
+  messageId: string;
+  updatedAt: number;
+}
+
+// Per-chat last generated media metadata so follow-up/cross-language visual revisions preserve the core subject
+const chatMediaContextMap = new Map<string, StoredChatMediaContext>();
+
+function extractMediaContextFromHistoryRows(
+  rows: Array<{ id: string; role: string; content: string }>
+): Omit<StoredChatMediaContext, "updatedAt"> | null {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.role !== "ai" && row.role !== "assistant") continue;
+    const text = row.content || "";
+
+    const videoMatch = text.match(/!\[video:([^\]]*)\]\((https?:\/\/[^\s)]+)\)/i);
+    if (videoMatch) {
+      const altTitle = (videoMatch[1] || "").trim();
+      const videoUrl = (videoMatch[2] || "").trim();
+      const prevUser = i > 0 && rows[i - 1]?.role === "user" ? rows[i - 1].content.trim() : "";
+      return {
+        lastMediaType: "video",
+        lastMediaPrompt: altTitle || prevUser,
+        detectedLanguage: "auto",
+        lastMediaUrl: videoUrl,
+        messageId: row.id,
+      };
+    }
+
+    const imgMatch = text.match(/!\[([^\]]*)\]\(((?:https?:\/\/|\/api\/image)[^\s)]+)\)/i);
+    if (imgMatch) {
+      const altTitle = (imgMatch[1] || "").trim();
+      const imageUrl = (imgMatch[2] || "").trim();
+      let recoveredPrompt = "";
+      if (imageUrl.startsWith("/api/image")) {
+        try {
+          const parsedProxy = new URL(imageUrl, "https://axioma.local");
+          const proxyPrompt = (parsedProxy.searchParams.get("prompt") || "").trim();
+          if (proxyPrompt) recoveredPrompt = proxyPrompt;
+        } catch {
+          // Ignore malformed relative URL
+        }
+      } else {
+        const pollinationsMatch = imageUrl.match(/pollinations\.ai\/(?:prompt|image)\/([^?#]+)/i);
+        if (pollinationsMatch?.[1]) {
+          try {
+            const decoded = decodeURIComponent(pollinationsMatch[1]).trim();
+            if (decoded) recoveredPrompt = decoded;
+          } catch {
+            // Ignore malformed URI encoding
+          }
+        }
+      }
+      const prevUser = i > 0 && rows[i - 1]?.role === "user" ? rows[i - 1].content.trim() : "";
+      return {
+        lastMediaType: "image",
+        lastMediaPrompt: recoveredPrompt || altTitle || prevUser,
+        detectedLanguage: "auto",
+        lastMediaUrl: imageUrl,
+        messageId: row.id,
+      };
+    }
+  }
+  return null;
+}
 
 function hashAuthToken(rawToken: string): string {
   return createHash("sha256").update(rawToken).digest("hex");
@@ -1308,9 +1418,12 @@ function cleanupInMemoryCaches(): void {
     authTokenCache.delete(oldestKey);
   }
 
-  for (const fallbackMap of [chatOwnerMap, messageAgentMap, inMemoryFeedbackFallback] as Array<
-    Map<string, unknown>
-  >) {
+  for (const fallbackMap of [
+    chatOwnerMap,
+    messageAgentMap,
+    inMemoryFeedbackFallback,
+    chatMediaContextMap,
+  ] as Array<Map<string, unknown>>) {
     while (fallbackMap.size > MAX_TRACKED_MAP_ENTRIES) {
       const oldestKey = fallbackMap.keys().next().value;
       if (oldestKey === undefined) break;
@@ -1608,7 +1721,11 @@ async function generateWithFallbackAndRetry(
   log: Logger,
   agentProfile: AgentProfile,
   onChunk?: (chunkText: string) => void,
-  extraInstruction?: string
+  extraInstruction?: string,
+  options?: {
+    customChain?: readonly string[];
+    thinkingMode?: string;
+  }
 ): Promise<{
   text: string;
   modelUsed: string;
@@ -1627,15 +1744,14 @@ async function generateWithFallbackAndRetry(
   let fallbackOverheadMs = 0;
   const attempts: AiAttemptLog[] = [];
 
-  // Prioritize models that are not currently in a 429/timeout cooldown (#7, #9)
-  const now = Date.now();
-  const availableModels = agentProfile.modelChain.filter(
-    (m) => (modelCooldownUntil.get(m) || 0) <= now
-  );
-  const cooledDownModels = agentProfile.modelChain.filter(
-    (m) => (modelCooldownUntil.get(m) || 0) > now
-  );
-  const orderedChain = [...availableModels, ...cooledDownModels];
+  const activeChain =
+    options?.customChain && options.customChain.length > 0
+      ? options.customChain
+      : agentProfile.modelChain;
+  const effectiveThinkingMode = options?.thinkingMode || "quick";
+
+  // Order activeChain safely so transient cooldowns never block all models in memory and 404 models are deprioritized (#7, #9)
+  const orderedChain = resolveOrderedModelChain(activeChain);
 
   for (let i = 0; i < orderedChain.length; i++) {
     const modelName = orderedChain[i];
@@ -1654,7 +1770,13 @@ async function generateWithFallbackAndRetry(
       break;
     }
 
-    const firstChunkTimeout = Math.min(AI_FIRST_CHUNK_TIMEOUT_MS, remainingBeforeAttempt);
+    const needsDeepThinkingHeadroom =
+      modelName.toLowerCase().includes("pro") ||
+      effectiveThinkingMode === "deep" ||
+      effectiveThinkingMode === "critical" ||
+      agentProfile.id === "axioma-architect";
+    const baseFirstChunkMs = needsDeepThinkingHeadroom ? 35_000 : AI_FIRST_CHUNK_TIMEOUT_MS;
+    const firstChunkTimeout = Math.min(baseFirstChunkMs, remainingBeforeAttempt);
     const controller = new AbortController();
     type TimeoutPhase = "none" | "first_chunk" | "chunk_idle";
     let timeoutPhase = "none" as TimeoutPhase;
@@ -1718,9 +1840,13 @@ async function generateWithFallbackAndRetry(
     );
 
     try {
-      const modelInstance = getModelInstance(modelName, agentProfile, extraInstruction);
+      const genConfig = buildModelGenerationConfig(modelName, agentProfile, {
+        extraInstruction,
+        thinkingMode: effectiveThinkingMode,
+        signal: controller.signal,
+      });
 
-      const runAttempt = async (): Promise<{
+      const executeWithConfig = async (activeGenConfig: GenerateContentConfig): Promise<{
         text: string;
         modelUsed: string;
         firstChunkMs: number;
@@ -1729,24 +1855,22 @@ async function generateWithFallbackAndRetry(
         usage?: GeminiTokenUsage;
       }> => {
         if (onChunk) {
-          const streamResult = await modelInstance.generateContentStream(
-            { contents },
-            { signal: controller.signal }
-          );
-          // Prevent unhandled rejection from the SDK's internal secondary tee stream
-          const safeResponsePromise = streamResult.response.catch(() => null);
+          const stream = await generateGeminiContentStream({
+            model: modelName,
+            contents,
+            config: activeGenConfig,
+          });
           let latestUsage: GeminiTokenUsage | undefined;
 
-          for await (const chunk of streamResult.stream) {
-            // Any incoming SSE packet from Gemini proves stream is alive; switch off first-chunk timer
+          for await (const chunk of stream) {
             armChunkIdleTimer();
-            const chunkUsage = extractGeminiUsageMetadata((chunk as any)?.usageMetadata);
+            const chunkUsage = extractGeminiUsageMetadata(chunk?.usageMetadata);
             if (chunkUsage) {
               latestUsage = chunkUsage;
             }
             let piece = "";
             try {
-              piece = chunk.text();
+              piece = chunk?.text || "";
             } catch (chunkTextErr: any) {
               if (chunksEmitted === 0) {
                 throw chunkTextErr;
@@ -1774,13 +1898,6 @@ async function generateWithFallbackAndRetry(
           if (!fullText.trim()) {
             throw new Error("Gemini stream returned an empty response.");
           }
-          if (!latestUsage) {
-            const finalResp = await Promise.race([
-              safeResponsePromise,
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 150)),
-            ]);
-            latestUsage = extractGeminiUsageMetadata((finalResp as any)?.usageMetadata);
-          }
           const attemptElapsed = Date.now() - attemptStartedAt;
           return {
             text: fullText,
@@ -1791,16 +1908,17 @@ async function generateWithFallbackAndRetry(
             usage: latestUsage,
           };
         } else {
-          const result = await modelInstance.generateContent(
-            { contents },
-            { signal: controller.signal }
-          );
+          const result = await generateGeminiContent({
+            model: modelName,
+            contents,
+            config: activeGenConfig,
+          });
           clearActiveTimer();
-          const text = result.response.text();
+          const text = result.text || "";
           if (!text || !text.trim()) {
             throw new Error("Gemini returned an empty response.");
           }
-          const usage = extractGeminiUsageMetadata((result.response as any)?.usageMetadata);
+          const usage = extractGeminiUsageMetadata(result.usageMetadata);
           const elapsed = Date.now() - attemptStartedAt;
           return {
             text,
@@ -1813,9 +1931,27 @@ async function generateWithFallbackAndRetry(
         }
       };
 
+      const runAttempt = async () => {
+        try {
+          return await executeWithConfig(genConfig);
+        } catch (innerErr: any) {
+          // If stream iteration itself threw HTTP 400 due to `thinkingConfig` before any chunk was emitted,
+          // retry the exact same model immediately WITHOUT `thinkingConfig` before falling back.
+          if (chunksEmitted === 0 && isThinkingConfig400Error(innerErr, genConfig)) {
+            console.warn(
+              `[GeminiConfig] Stream on "${modelName}" failed with 400 on thinkingConfig; retrying "${modelName}" without thinkingConfig...`
+            );
+            const { thinkingConfig: _omit, ...configWithoutThinking } = genConfig;
+            armFirstChunkTimer();
+            return await executeWithConfig(configWithoutThinking);
+          }
+          throw innerErr;
+        }
+      };
+
       const outcome = await Promise.race([runAttempt(), abortPromise]);
       const attemptElapsed = Date.now() - attemptStartedAt;
-      modelCooldownUntil.delete(modelName);
+      clearModelCooldown(modelName);
       attempts.push({
         model: modelName,
         status: "ok",
@@ -1853,19 +1989,21 @@ async function generateWithFallbackAndRetry(
 
       const is404NotFound =
         err?.status === 404 ||
+        err?.statusCode === 404 ||
         errMsgLower.includes("404") ||
         errMsgLower.includes("not found") ||
+        errMsgLower.includes("no longer available") ||
         errMsgLower.includes("deprecated");
 
       if (is404NotFound) {
-        modelCooldownUntil.set(modelName, Date.now() + COOLDOWN_DURATIONS.NOT_FOUND_404);
+        recordModel404Cooldown(modelName);
       } else if (isZeroQuota || isZeroQuotaError(err)) {
         modelCooldownUntil.set(modelName, Date.now() + COOLDOWN_DURATIONS.DAILY_QUOTA_ZERO);
       } else if (timeoutPhase === "first_chunk" || timeoutPhase === "chunk_idle") {
         modelCooldownUntil.set(modelName, Date.now() + COOLDOWN_DURATIONS.TIMEOUT);
       } else if (isQuotaOrRateLimitError(err)) {
         modelCooldownUntil.set(modelName, Date.now() + COOLDOWN_DURATIONS.QUOTA_429);
-      } else {
+      } else if (isRetryableGeminiError(err)) {
         modelCooldownUntil.set(modelName, Date.now() + COOLDOWN_DURATIONS.SERVER_ERROR_5XX);
       }
 
@@ -1891,21 +2029,20 @@ async function generateWithFallbackAndRetry(
           ? `FIRST_CHUNK_TIMEOUT after ${firstChunkTimeout}ms`
           : timeoutPhase === "chunk_idle"
           ? `STREAM_IDLE_TIMEOUT after ${AI_CHUNK_IDLE_TIMEOUT_MS}ms idle (chunks=${chunksEmitted})`
-          : `status=${err?.status ?? "n/a"}`;
+          : `status=${err?.status ?? err?.statusCode ?? "n/a"}`;
 
-      console.error("[SSE_ERROR]", {
-        model: modelName,
-        attempt,
-        chunksEmitted,
-        timeoutPhase,
-        status: err?.status,
-        message: err?.message || String(err),
+      // Mandatory real error log on server terminal for EVERY model attempt before continuing to fallback
+      console.error("[GeminiAttemptError]", {
+        modelName,
+        status: err?.status ?? err?.statusCode,
+        message: sanitizeGeminiErrorMessage(err?.message),
+        details: err?.errorDetails,
       });
 
       log.warn(
-        `STEP3 attempt ${attempt} (${modelName}) failed after ${attemptElapsed}ms (${reason}): ${String(
+        `STEP3 attempt ${attempt} (${modelName}) failed after ${attemptElapsed}ms (${reason}): ${sanitizeGeminiErrorMessage(
           err?.message || err
-        ).slice(0, 300)}`
+        ).slice(0, 500)}`
       );
 
       // If chunks were already streamed and the model dropped mid-stream (e.g. Google 503 / Failed to parse stream),
@@ -1945,22 +2082,26 @@ async function generateWithFallbackAndRetry(
               log.info(
                 `STEP3 mid-stream recovery: continuing ${fullText.length} chars on fallback model "${fallbackModel}"`
               );
-              const fbInstance = getModelInstance(fallbackModel, agentProfile, extraInstruction);
-              const fbStream = await fbInstance.generateContentStream(
-                { contents: continuationContents },
-                { signal: fbController.signal }
-              );
-              const safeFbRespPromise = fbStream.response.catch(() => null);
+              const fbConfig = buildModelGenerationConfig(fallbackModel, agentProfile, {
+                extraInstruction,
+                thinkingMode: effectiveThinkingMode,
+                signal: fbController.signal,
+              });
+              const fbStream = await generateGeminiContentStream({
+                model: fallbackModel,
+                contents: continuationContents,
+                config: fbConfig,
+              });
               let fbUsage: GeminiTokenUsage | undefined;
 
               let fbChunks = 0;
-              for await (const fbChunk of fbStream.stream) {
+              for await (const fbChunk of fbStream) {
                 resetFbTimer();
-                const chunkU = extractGeminiUsageMetadata((fbChunk as any)?.usageMetadata);
+                const chunkU = extractGeminiUsageMetadata(fbChunk?.usageMetadata);
                 if (chunkU) fbUsage = chunkU;
                 let fbPiece = "";
                 try {
-                  fbPiece = fbChunk.text();
+                  fbPiece = fbChunk?.text || "";
                 } catch {
                   continue;
                 }
@@ -1976,13 +2117,6 @@ async function generateWithFallbackAndRetry(
               parentSignal.removeEventListener("abort", onFbParentAbort);
 
               if (fbChunks > 0) {
-                if (!fbUsage) {
-                  const fbFinalResp = await Promise.race([
-                    safeFbRespPromise,
-                    new Promise<null>((resolve) => setTimeout(() => resolve(null), 150)),
-                  ]);
-                  fbUsage = extractGeminiUsageMetadata((fbFinalResp as any)?.usageMetadata);
-                }
                 const fbElapsed = Date.now() - fbStart;
                 modelCooldownUntil.delete(fallbackModel);
                 attempts.push({
@@ -2038,16 +2172,28 @@ async function generateWithFallbackAndRetry(
           timeoutPhase === "chunk_idle" ? "timeout" : isStreamParseOrOverload ? "busy" : "failed",
           errMessage,
           timeoutPhase === "chunk_idle" ? 504 : isStreamParseOrOverload ? 503 : 502,
-          fullText
+          fullText,
+          err?.message || String(err)
         );
       }
 
       if (!attemptTimedOut && !isRetryableGeminiError(err)) {
+        const rawStatus = typeof (err?.status ?? err?.statusCode) === "number" ? (err?.status ?? err?.statusCode) : 500;
+        log.error(
+          `STEP3 non-retryable Gemini error on "${modelName}" (HTTP ${rawStatus}): ${sanitizeGeminiErrorMessage(
+            err?.message || String(err)
+          )}`
+        );
+        const userFacingNonRetryable =
+          rawStatus === 401
+            ? "Konfigurasi autentikasi layanan AI belum valid (401). Periksa GEMINI_API_KEY di server."
+            : "Gagal menghasilkan balasan AI karena kesalahan konfigurasi permintaan. Silakan coba lagi beberapa saat.";
         throw new AiGenerationError(
           "failed",
-          "Gagal menghasilkan balasan AI. Silakan coba lagi beberapa saat.",
-          500,
-          fullText
+          userFacingNonRetryable,
+          rawStatus === 401 ? 502 : 500,
+          fullText,
+          err?.message || String(err)
         );
       }
       // Switch immediately to the next fallback model without an artificial 2s sleep (#7)
@@ -2057,18 +2203,31 @@ async function generateWithFallbackAndRetry(
     }
   }
 
-  if (lastAttemptTimedOut && !lastError?.status) {
+  const sanitizedLastMessage = sanitizeGeminiErrorMessage(
+    lastError?.message || String(lastError || "unknown")
+  );
+  console.error("[GeminiChainExhausted] All models in chain failed:", {
+    attemptedModels: attempts,
+    lastStatus: lastError?.status ?? lastError?.statusCode,
+    lastMessage: sanitizedLastMessage,
+  });
+
+  if (lastAttemptTimedOut && !(lastError?.status ?? lastError?.statusCode)) {
     throw new AiGenerationError(
       "timeout",
       `Model AI tidak merespons dalam batas waktu ${Math.round(AI_TOTAL_SETUP_BUDGET_MS / 1000)} detik. Silakan coba lagi.`,
-      504
+      504,
+      "",
+      sanitizedLastMessage
     );
   }
 
   throw new AiGenerationError(
     "busy",
-    "Semua model AI sedang sibuk (traffic tinggi). Silakan coba kirim pesan kembali dalam beberapa saat.",
-    503
+    "Semua model AI sedang sibuk (trafik tinggi). Silakan coba kirim pesan kembali dalam beberapa saat.",
+    503,
+    "",
+    sanitizedLastMessage
   );
 }
 
@@ -3312,6 +3471,44 @@ app.post(
   }
 );
 
+// Server-Side Watermark-Free Image Proxy Endpoint: GET /api/image
+app.get("/api/image", async (req: Request, res: Response) => {
+  const rawPrompt = typeof req.query.prompt === "string" ? req.query.prompt.trim() : "";
+  if (!rawPrompt) {
+    return res.status(400).json({
+      success: false,
+      code: "prompt_required",
+      error: "Parameter prompt wajib diisi.",
+    });
+  }
+
+  try {
+    const seed = typeof req.query.seed === "string" ? req.query.seed : undefined;
+    const width = req.query.width ? Number(req.query.width) : 1024;
+    const height = req.query.height ? Number(req.query.height) : 1024;
+    const fresh = req.query.fresh === "1";
+
+    const img = await fetchServerSideGeneratedImageBuffer({
+      prompt: rawPrompt,
+      seed,
+      width,
+      height,
+    });
+
+    res.setHeader("Content-Type", img.mimeType || "image/jpeg");
+    res.setHeader("Cache-Control", fresh ? "no-store" : "private, max-age=3600");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    return res.status(200).send(img.buffer);
+  } catch (err: any) {
+    console.error("[GET /api/image] Upstream image proxy failed:", err?.message || err);
+    return res.status(502).json({
+      success: false,
+      code: "image_proxy_failed",
+      error: "Gagal memuat visual saat ini.",
+    });
+  }
+});
+
 // Media Generation Endpoint 1: POST /api/generate/image
 app.post(
   "/api/generate/image",
@@ -3363,17 +3560,32 @@ app.post(
       }
 
       log.info(`Generating image for prompt: "${prompt.slice(0, 50)}..." from ip=${clientIp}`);
-      let strictPrompt = prompt.trim();
-      try {
-        const translated = await buildStrictVisualPrompt(prompt, "image");
-        if (translated && translated.trim()) {
-          strictPrompt = translated.trim();
-        }
-      } catch (promptErr: any) {
-        console.error("[/api/generate/image] buildStrictVisualPrompt failed, using raw prompt:", promptErr);
-        log.warn(`buildStrictVisualPrompt fallback to raw prompt: ${promptErr?.message || promptErr}`);
+      const routerOut = await runUnifiedMultilingualMediaRouter({
+        userMessage: prompt,
+        recentMessages: Array.isArray(req.body?.recentMessages) ? req.body.recentMessages : undefined,
+        lastMediaPrompt:
+          typeof req.body?.lastMediaPrompt === "string" ? req.body.lastMediaPrompt : undefined,
+        lastMediaType:
+          req.body?.lastMediaType === "image" || req.body?.lastMediaType === "video"
+            ? req.body.lastMediaType
+            : undefined,
+        forcedMediaType: "image",
+      });
+      if (routerOut.mediaType === "none") {
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        return res.status(200).json({
+          success: true,
+          mediaType: "none",
+          needsClarification: Boolean(routerOut.needsClarification),
+          detectedLanguage: routerOut.detectedLanguage,
+          assistantReply: routerOut.assistantReply,
+          data: routerOut.assistantReply,
+        });
       }
-      const result = await generateMediaImage(prompt, strictPrompt);
+
+      const result = await generateMediaImage(routerOut.mediaPrompt, {
+        originalPrompt: prompt,
+      });
       let tokenSummary: TokenUsageSummary | null = null;
       if (user?.authenticated) {
         const promptEst = Math.min(MEDIA_TOKEN_COST, estimateTokenCountFromChars(prompt.length));
@@ -3393,7 +3605,12 @@ app.post(
         url: result.url,
         imageUrl: result.url,
         mediaType: "image",
+        mediaTitle: routerOut.mediaTitle,
         source: result.source,
+        seed: result.seed,
+        detectedLanguage: routerOut.detectedLanguage,
+        assistantReply: routerOut.assistantReply,
+        mediaPrompt: result.mediaPrompt,
         revisedPrompt: result.revisedPrompt,
         enhanced_prompt: result.enhancedPrompt,
         original_prompt: result.originalPrompt,
@@ -3476,17 +3693,41 @@ app.post(
       }
 
       log.info(`Generating video design for prompt: "${prompt.slice(0, 50)}..." from ip=${clientIp}`);
-      let strictPrompt = prompt.trim();
-      try {
-        const translated = await buildStrictVisualPrompt(prompt, "video");
-        if (translated && translated.trim()) {
-          strictPrompt = translated.trim();
-        }
-      } catch (promptErr: any) {
-        console.error("[/api/generate/video] buildStrictVisualPrompt failed, using raw prompt:", promptErr);
-        log.warn(`buildStrictVisualPrompt fallback to raw prompt: ${promptErr?.message || promptErr}`);
+      const routerOut = await runUnifiedMultilingualMediaRouter({
+        userMessage: prompt,
+        recentMessages: Array.isArray(req.body?.recentMessages) ? req.body.recentMessages : undefined,
+        lastMediaPrompt:
+          typeof req.body?.lastMediaPrompt === "string" ? req.body.lastMediaPrompt : undefined,
+        lastMediaType:
+          req.body?.lastMediaType === "image" || req.body?.lastMediaType === "video"
+            ? req.body.lastMediaType
+            : undefined,
+        forcedMediaType: "video",
+      });
+      if (routerOut.mediaType === "none") {
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        return res.status(200).json({
+          success: true,
+          mediaType: "none",
+          needsClarification: Boolean(routerOut.needsClarification),
+          detectedLanguage: routerOut.detectedLanguage,
+          assistantReply: routerOut.assistantReply,
+          data: routerOut.assistantReply,
+        });
       }
-      const result = await generateMediaVideo(prompt, strictPrompt);
+
+      const boundJobId =
+        (typeof req.body?.job_id === "string" && req.body.job_id.trim()) ||
+        (typeof req.body?.message_id === "string" && req.body.message_id.trim()) ||
+        randomUUID();
+      const result = await generateMediaVideo(routerOut.mediaPrompt, {
+        originalPrompt: prompt,
+        searchKeywords: routerOut.searchKeywords,
+        jobId: boundJobId,
+        messageId:
+          (typeof req.body?.message_id === "string" && req.body.message_id.trim()) || boundJobId,
+        userId: user?.id,
+      });
       let tokenSummary: TokenUsageSummary | null = null;
       if (user?.authenticated) {
         const promptEst = Math.min(MEDIA_TOKEN_COST, estimateTokenCountFromChars(prompt.length));
@@ -3504,10 +3745,16 @@ app.post(
       return res.status(200).json({
         success: true,
         status: result.status,
+        jobId: result.jobId,
+        message_id: result.messageId,
         video_url: result.videoUrl,
         videoUrl: result.videoUrl,
         mediaType: "video",
+        mediaTitle: routerOut.mediaTitle,
         operation_name: result.operationName,
+        detectedLanguage: routerOut.detectedLanguage,
+        assistantReply: routerOut.assistantReply,
+        mediaPrompt: result.mediaPrompt,
         revisedPrompt: result.revisedPrompt,
         enhanced_prompt: result.enhancedPrompt,
         original_prompt: result.originalPrompt,
@@ -3541,6 +3788,47 @@ app.post(
     }
   }
 );
+
+// Async Video Job Polling Endpoint (strictly bound to jobId & messageId)
+app.get("/api/generate/video/status/:jobId", async (req: Request, res: Response) => {
+  const requestId = randomUUID().slice(0, 8);
+  const log = createLogger(requestId);
+  try {
+    const { user } = await resolveRequestUser(req, log);
+    const jobId = String(req.params.jobId || "").trim();
+    if (!jobId) {
+      return res.status(400).json({
+        success: false,
+        code: "job_id_required",
+        error: "Parameter jobId diperlukan.",
+      });
+    }
+    const job = await pollVideoJobById(jobId, user?.authenticated ? user.id : undefined);
+    if (!job) {
+      return res.status(404).json({
+        success: false,
+        code: "job_not_found",
+        error: "Status pekerjaan video tidak ditemukan.",
+      });
+    }
+    return res.status(200).json({
+      success: true,
+      jobId: job.jobId,
+      messageId: job.messageId,
+      chatId: job.chatId,
+      status: job.status,
+      videoUrl: job.videoUrl,
+      mediaPrompt: job.mediaPrompt,
+    });
+  } catch (err: any) {
+    log.error("GET /api/generate/video/status error", err);
+    return res.status(500).json({
+      success: false,
+      code: "video_status_failed",
+      error: "Gagal memeriksa status video.",
+    });
+  }
+});
 
 // Track in-flight streaming requests per chat so DELETE /api/chats/:id can abort background streams immediately (#2)
 const activeChatStreams = new Map<string, AbortController>();
@@ -3599,25 +3887,21 @@ app.post(
       const { result: rawText, modelUsed } = await callGeminiWithFallback(
         async (modelName, signal) => {
           recordGeminiCallAttempt();
-          const isThinkingCapable =
-            modelName === "gemini-3-flash-preview" ||
-            modelName.includes("preview") ||
-            modelName.includes("thinking");
-          const generationConfig: Record<string, any> = {
-            temperature: 0.2,
-            responseMimeType: "application/json",
-          };
-          if (isThinkingCapable) {
-            generationConfig.thinkingConfig = { thinkingBudget: 0 };
-          }
-          const model = genAI.getGenerativeModel({
+          const thinkingConfig = resolveThinkingConfig(modelName, { thinkingMode: "quick" });
+          const resp = await generateGeminiContent({
             model: modelName,
-            generationConfig,
+            contents: prompt,
+            config: {
+              temperature: 0.2,
+              responseMimeType: "application/json",
+              abortSignal: signal,
+              ...(thinkingConfig ? { thinkingConfig } : {}),
+            },
           });
-          const resp = await model.generateContent(prompt, { signal });
-          return resp.response.text();
+          return resp.text || "";
         },
         {
+          customChain: getOmniModelChain(),
           purpose: "chat_checkpoint",
           timeoutMs: 15_000,
         }
@@ -3708,25 +3992,21 @@ app.post(
       const { result: rawText, modelUsed } = await callGeminiWithFallback(
         async (modelName, signal) => {
           recordGeminiCallAttempt();
-          const isThinkingCapable =
-            modelName === "gemini-3-flash-preview" ||
-            modelName.includes("preview") ||
-            modelName.includes("thinking");
-          const generationConfig: Record<string, any> = {
-            temperature: 0.2,
-            responseMimeType: "application/json",
-          };
-          if (isThinkingCapable) {
-            generationConfig.thinkingConfig = { thinkingBudget: 0 };
-          }
-          const model = genAI.getGenerativeModel({
+          const thinkingConfig = resolveThinkingConfig(modelName, { thinkingMode: "quick" });
+          const resp = await generateGeminiContent({
             model: modelName,
-            generationConfig,
+            contents: prompt,
+            config: {
+              temperature: 0.2,
+              responseMimeType: "application/json",
+              abortSignal: signal,
+              ...(thinkingConfig ? { thinkingConfig } : {}),
+            },
           });
-          const resp = await model.generateContent(prompt, { signal });
-          return resp.response.text();
+          return resp.text || "";
         },
         {
+          customChain: getOmniModelChain(),
           purpose: "chat_decision",
           timeoutMs: 15_000,
         }
@@ -3805,25 +4085,21 @@ app.post(
       const { result: rawText, modelUsed } = await callGeminiWithFallback(
         async (modelName, signal) => {
           recordGeminiCallAttempt();
-          const isThinkingCapable =
-            modelName === "gemini-3-flash-preview" ||
-            modelName.includes("preview") ||
-            modelName.includes("thinking");
-          const generationConfig: Record<string, any> = {
-            temperature: 0.3,
-            responseMimeType: "application/json",
-          };
-          if (isThinkingCapable) {
-            generationConfig.thinkingConfig = { thinkingBudget: 0 };
-          }
-          const model = genAI.getGenerativeModel({
+          const thinkingConfig = resolveThinkingConfig(modelName, { thinkingMode: "quick" });
+          const resp = await generateGeminiContent({
             model: modelName,
-            generationConfig,
+            contents: prompt,
+            config: {
+              temperature: 0.3,
+              responseMimeType: "application/json",
+              abortSignal: signal,
+              ...(thinkingConfig ? { thinkingConfig } : {}),
+            },
           });
-          const resp = await model.generateContent(prompt, { signal });
-          return resp.response.text();
+          return resp.text || "";
         },
         {
+          customChain: getOmniModelChain(),
           purpose: "chat_enhance_prompt",
           timeoutMs: 15_000,
         }
@@ -4064,27 +4340,23 @@ app.post(
       const { result: rawText, modelUsed } = await callGeminiWithFallback(
         async (modelName, signal) => {
           recordGeminiCallAttempt();
-          const isThinkingCapable =
-            modelName === "gemini-3-flash-preview" ||
-            modelName.includes("preview") ||
-            modelName.includes("thinking");
-          const generationConfig: Record<string, any> = {
-            temperature: 0.4,
-            responseMimeType: "application/json",
-          };
-          if (isThinkingCapable) {
-            generationConfig.thinkingConfig = { thinkingBudget: 0 };
-          }
-          const model = genAI.getGenerativeModel({
+          const thinkingConfig = resolveThinkingConfig(modelName, { thinkingMode: "deep" });
+          const resp = await generateGeminiContent({
             model: modelName,
-            generationConfig,
+            contents: prompt,
+            config: {
+              temperature: 0.4,
+              responseMimeType: "application/json",
+              abortSignal: signal,
+              ...(thinkingConfig ? { thinkingConfig } : {}),
+            },
           });
-          const resp = await model.generateContent(prompt, { signal });
-          return resp.response.text();
+          return resp.text || "";
         },
         {
+          customChain: getProModelChain(),
           purpose: "chat_lens",
-          timeoutMs: 20_000,
+          timeoutMs: 25_000,
         }
       );
 
@@ -4183,25 +4455,21 @@ app.post(
       const { result: rawText, modelUsed } = await callGeminiWithFallback(
         async (modelName, signal) => {
           recordGeminiCallAttempt();
-          const isThinkingCapable =
-            modelName === "gemini-3-flash-preview" ||
-            modelName.includes("preview") ||
-            modelName.includes("thinking");
-          const generationConfig: Record<string, any> = {
-            temperature: 0.35,
-            responseMimeType: "application/json",
-          };
-          if (isThinkingCapable) {
-            generationConfig.thinkingConfig = { thinkingBudget: 0 };
-          }
-          const model = genAI.getGenerativeModel({
+          const thinkingConfig = resolveThinkingConfig(modelName, { thinkingMode: "quick" });
+          const resp = await generateGeminiContent({
             model: modelName,
-            generationConfig,
+            contents: prompt,
+            config: {
+              temperature: 0.35,
+              responseMimeType: "application/json",
+              abortSignal: signal,
+              ...(thinkingConfig ? { thinkingConfig } : {}),
+            },
           });
-          const resp = await model.generateContent(prompt, { signal });
-          return resp.response.text();
+          return resp.text || "";
         },
         {
+          customChain: getOmniModelChain(),
           purpose: "chat_edit_selection",
           timeoutMs: 15_000,
         }
@@ -4343,7 +4611,7 @@ app.post(
 
     const langDirective =
       language === "auto"
-        ? "Gunakan Bahasa Indonesia yang jelas dan natural (atau ikuti bahasa dominan pada gambar)."
+        ? "Gunakan bahasa yang SAMA dengan instruksi pengguna (atau ikuti bahasa dominan pada gambar bila tidak ada instruksi teks)."
         : `Gunakan kode bahasa: ${language}.`;
 
     const visionPrompt = [
@@ -4363,22 +4631,32 @@ app.post(
           return await callGeminiWithFallback(
             async (modelName, signal) => {
               recordGeminiCallAttempt();
-              const model = genAI.getGenerativeModel({ model: modelName });
-              const resp = await model.generateContent(
-                [
-                  { text: visionPrompt },
+              const thinkingConfig = resolveThinkingConfig(modelName, { thinkingMode: "quick" });
+              const resp = await generateGeminiContent({
+                model: modelName,
+                contents: [
                   {
-                    inlineData: {
-                      mimeType: rawMime,
-                      data: cleanBase64,
-                    },
+                    role: "user",
+                    parts: [
+                      { text: visionPrompt },
+                      {
+                        inlineData: {
+                          mimeType: rawMime,
+                          data: cleanBase64,
+                        },
+                      },
+                    ],
                   },
                 ],
-                { signal }
-              );
-              return resp.response.text();
+                config: {
+                  abortSignal: signal,
+                  ...(thinkingConfig ? { thinkingConfig } : {}),
+                },
+              });
+              return resp.text || "";
             },
             {
+              customChain: getOmniModelChain(),
               purpose: `vision_${rawMode}`,
               timeoutMs: 25_000,
             }
@@ -4531,22 +4809,32 @@ app.post(
           return await callGeminiWithFallback(
             async (modelName, signal) => {
               recordGeminiCallAttempt();
-              const model = genAI.getGenerativeModel({ model: modelName });
-              const resp = await model.generateContent(
-                [
-                  { text: prompt },
+              const thinkingConfig = resolveThinkingConfig(modelName, { thinkingMode: "deep" });
+              const resp = await generateGeminiContent({
+                model: modelName,
+                contents: [
                   {
-                    inlineData: {
-                      mimeType: "application/pdf",
-                      data: pdfValidation.cleanBase64!,
-                    },
+                    role: "user",
+                    parts: [
+                      { text: prompt },
+                      {
+                        inlineData: {
+                          mimeType: "application/pdf",
+                          data: pdfValidation.cleanBase64!,
+                        },
+                      },
+                    ],
                   },
                 ],
-                { signal }
-              );
-              return resp.response.text();
+                config: {
+                  abortSignal: signal,
+                  ...(thinkingConfig ? { thinkingConfig } : {}),
+                },
+              });
+              return resp.text || "";
             },
             {
+              customChain: getProModelChain(),
               purpose: `pdf_${rawMode}`,
               timeoutMs: 35_000,
             }
@@ -4686,7 +4974,7 @@ app.post(
     for (const turn of history) {
       const prev = contents[contents.length - 1];
       if (prev && prev.role === turn.role) {
-        const existingText = (prev.parts[0] as any)?.text || "";
+        const existingText = (prev.parts?.[0] as any)?.text || "";
         prev.parts = [{ text: `${existingText}\n\n${turn.text}` }];
       } else {
         contents.push({ role: turn.role, parts: [{ text: turn.text }] });
@@ -4694,7 +4982,7 @@ app.post(
     }
     const lastTurn = contents[contents.length - 1];
     if (lastTurn && lastTurn.role === "user") {
-      const existingText = (lastTurn.parts[0] as any)?.text || "";
+      const existingText = (lastTurn.parts?.[0] as any)?.text || "";
       if (existingText !== message) {
         lastTurn.parts = [{ text: `${existingText}\n\n${message}` }];
       }
@@ -4712,15 +5000,21 @@ app.post(
           return await callGeminiWithFallback(
             async (modelName, signal) => {
               recordGeminiCallAttempt();
-              const model = genAI.getGenerativeModel({
+              const thinkingConfig = resolveThinkingConfig(modelName, { thinkingMode: "quick" });
+              const resp = await generateGeminiContent({
                 model: modelName,
-                systemInstruction,
-                generationConfig: { temperature: 0.7 },
+                contents,
+                config: {
+                  systemInstruction,
+                  temperature: 0.7,
+                  abortSignal: signal,
+                  ...(thinkingConfig ? { thinkingConfig } : {}),
+                },
               });
-              const resp = await model.generateContent({ contents }, { signal });
-              return resp.response.text();
+              return resp.text || "";
             },
             {
+              customChain: getOmniModelChain(),
               purpose: "roleplay_turn",
               timeoutMs: 20_000,
             }
@@ -4848,25 +5142,21 @@ app.post(
           return await callGeminiWithFallback(
             async (modelName, signal) => {
               recordGeminiCallAttempt();
-              const isThinkingCapable =
-                modelName === "gemini-3-flash-preview" ||
-                modelName.includes("preview") ||
-                modelName.includes("thinking");
-              const generationConfig: Record<string, any> = {
-                temperature: 0.35,
-                responseMimeType: "application/json",
-              };
-              if (isThinkingCapable) {
-                generationConfig.thinkingConfig = { thinkingBudget: 0 };
-              }
-              const model = genAI.getGenerativeModel({
+              const thinkingConfig = resolveThinkingConfig(modelName, { thinkingMode: "deep" });
+              const resp = await generateGeminiContent({
                 model: modelName,
-                generationConfig,
+                contents: prompt,
+                config: {
+                  temperature: 0.35,
+                  responseMimeType: "application/json",
+                  abortSignal: signal,
+                  ...(thinkingConfig ? { thinkingConfig } : {}),
+                },
               });
-              const resp = await model.generateContent(prompt, { signal });
-              return resp.response.text();
+              return resp.text || "";
             },
             {
+              customChain: getProModelChain(),
               purpose: "roleplay_report",
               timeoutMs: 25_000,
             }
@@ -4972,6 +5262,14 @@ app.post(
     let insertedUserMessageId: string | null = null;
     let effectiveChatId: string | null = null;
 
+    const flushSseSocket = () => {
+      try {
+        (res as any).flush?.();
+      } catch {
+        // Ignore if underlying transport has no compression flush method
+      }
+    };
+
     let heartbeatTimer: NodeJS.Timeout | null = null;
     const startHeartbeat = () => {
       if (heartbeatTimer !== null) return;
@@ -4979,6 +5277,7 @@ app.post(
         if (sseStarted && !res.writableEnded && !clientDisconnected) {
           try {
             res.write(": ping\n\n");
+            flushSseSocket();
           } catch {
             // Client closed stream connection safely
           }
@@ -4999,6 +5298,7 @@ app.post(
       }
       try {
         res.write(`data: ${JSON.stringify(payload)}\n\n`);
+        flushSseSocket();
         return true;
       } catch (writeErr: any) {
         log.warn(`SSE write warning: ${writeErr?.message || writeErr}`);
@@ -5008,6 +5308,10 @@ app.post(
 
     const sendJson = (status: number, body: ApiResponse<string>) => {
       stopHeartbeat();
+      const safeDebugReason =
+        !IS_PRODUCTION && body.debugReason
+          ? sanitizeGeminiErrorMessage(body.debugReason)
+          : undefined;
       if (res.headersSent) {
         if (sseStarted && !res.writableEnded) {
           try {
@@ -5018,6 +5322,7 @@ app.post(
                 code: body.code || "error",
                 error: errText,
                 message: errText,
+                ...(safeDebugReason ? { debugReason: safeDebugReason } : {}),
               })}\n\n`
             );
             res.end();
@@ -5033,7 +5338,9 @@ app.post(
         }${body.error ? ` error="${body.error}"` : ""}`
       );
       res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.status(status).json(body);
+      res.status(status).json(
+        safeDebugReason ? { ...body, debugReason: safeDebugReason } : body
+      );
     };
 
     let watchdog: ReturnType<typeof setTimeout> | null = null;
@@ -5615,23 +5922,98 @@ app.post(
       const promptText = userContent || "Analisis dan jelaskan isi berkas yang dilampirkan oleh pengguna.";
       const geminiContents = buildNormalizedGeminiContents(effectiveHistoryRows, promptText, latestAttachmentParts);
 
-      // Step 3: Generate response using Gemini API with a pre-assigned UUID for the AI message (#3, #4)
+      // Step 3: Route model chain BEFORE AI execution via `selectModel()` & generate response with pre-assigned UUID
+      const routedModel = selectModel({
+        agentId: agentProfile.id,
+        thinkingMode,
+        intent: detectedIntent,
+        language,
+        messageLength: rawMessageText.length,
+      });
       const preGeneratedAiMsgId = randomUUID();
       let aiResponseText = "";
       let streamedTextSoFar = "";
-      let modelUsed: string = agentProfile.modelChain[0];
+      let modelUsed: string = routedModel.selectedModel;
 
-      // Check for Direct or Manual Media Generation Intent (Image or Video)
+      // Check for Direct, Follow-up Revision, or Manual Media Generation Intent via Unified Multilingual Media Router
       const hasAttachment = latestAttachmentParts.length > 0 || effectiveAttachmentIds.length > 0;
       const explicitMediaMode = (req.body as any)?.media_mode;
-      const directMediaIntent =
+      const forcedMediaType: "image" | "video" | undefined =
         explicitMediaMode === "image" || explicitMediaMode === "video"
-          ? ({ type: explicitMediaMode } as const)
-          : detectDirectMediaIntent(userContent, hasAttachment);
+          ? explicitMediaMode
+          : undefined;
 
-      const isImageRequest = directMediaIntent?.type === "image";
-      const isVideoRequest = directMediaIntent?.type === "video";
+      // Resolve prior media context for follow-up/revision requests (when history context is enabled)
+      const rawBodyMediaCtx =
+        resolvedContextControl.useHistory &&
+        (req.body as any)?.lastMediaContext &&
+        typeof (req.body as any).lastMediaContext === "object"
+          ? (req.body as any).lastMediaContext
+          : null;
+
+      const clientPriorMediaCtx =
+        rawBodyMediaCtx &&
+        (rawBodyMediaCtx.lastMediaType === "image" || rawBodyMediaCtx.lastMediaType === "video") &&
+        typeof rawBodyMediaCtx.lastMediaPrompt === "string" &&
+        rawBodyMediaCtx.lastMediaPrompt.trim()
+          ? {
+              lastMediaType: rawBodyMediaCtx.lastMediaType as "image" | "video",
+              lastMediaPrompt: rawBodyMediaCtx.lastMediaPrompt.trim().slice(0, 900),
+              detectedLanguage:
+                typeof rawBodyMediaCtx.detectedLanguage === "string"
+                  ? rawBodyMediaCtx.detectedLanguage.trim().slice(0, 24)
+                  : "auto",
+              lastMediaUrl:
+                typeof rawBodyMediaCtx.lastMediaUrl === "string"
+                  ? rawBodyMediaCtx.lastMediaUrl.trim().slice(0, 1200)
+                  : undefined,
+            }
+          : null;
+
+      const memoryPriorMediaCtx = resolvedContextControl.useHistory
+        ? chatMediaContextMap.get(trimmedChatId) || null
+        : null;
+
+      const historyFallbackMediaCtx =
+        resolvedContextControl.useHistory && !clientPriorMediaCtx && !memoryPriorMediaCtx
+          ? extractMediaContextFromHistoryRows(effectiveHistoryRows)
+          : null;
+
+      const priorMediaCtx = clientPriorMediaCtx || memoryPriorMediaCtx || historyFallbackMediaCtx;
+
+      const rawRecentMediaTurns = Array.isArray((req.body as any)?.recentMediaTurns)
+        ? ((req.body as any).recentMediaTurns as any[])
+        : null;
+
+      const recentMediaTurns: MediaRouterHistoryTurn[] = !resolvedContextControl.useHistory
+        ? []
+        : rawRecentMediaTurns && rawRecentMediaTurns.length > 0
+        ? rawRecentMediaTurns
+            .slice(-6)
+            .map((t: any): MediaRouterHistoryTurn => ({
+              role: t?.role === "user" ? "user" : "ai",
+              content: typeof t?.content === "string" ? t.content.slice(0, 800) : "",
+              ...(t?.mediaType === "image" || t?.mediaType === "video"
+                ? { mediaType: t.mediaType }
+                : {}),
+              ...(typeof t?.mediaPrompt === "string" && t.mediaPrompt.trim()
+                ? { mediaPrompt: t.mediaPrompt.trim().slice(0, 600) }
+                : {}),
+              ...(typeof t?.detectedLanguage === "string" && t.detectedLanguage.trim()
+                ? { detectedLanguage: t.detectedLanguage.trim().slice(0, 24) }
+                : {}),
+            }))
+            .filter((t) => Boolean(t.content.trim()))
+        : effectiveHistoryRows.slice(-6).map((r) => ({
+            role: r.role === "user" ? "user" : "ai",
+            content: (r.content || "").slice(0, 800),
+          }));
+
+      let mediaPromptClean: string | undefined;
       let mediaRevisedPrompt: string | undefined;
+      let mediaDetectedLanguage: string | undefined;
+      let mediaAssistantReply: string | undefined;
+      let mediaVideoJobId: string | undefined;
       let mediaImageUrl: string | undefined;
       let mediaVideoUrl: string | undefined;
       let mediaResultType: "image" | "video" | undefined;
@@ -5640,12 +6022,19 @@ app.post(
       const ensureSseStreamStarted = () => {
         if (sseStarted || res.headersSent) return;
         sseStarted = true;
+        req.socket?.setNoDelay?.(true);
+        res.socket?.setNoDelay?.(true);
         res.status(200);
         res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
         res.setHeader("Cache-Control", "no-cache, no-transform");
         res.setHeader("Connection", "keep-alive");
         res.setHeader("X-Accel-Buffering", "no");
+        res.setHeader("Content-Encoding", "identity");
         res.flushHeaders?.();
+        // Send a 2 KB SSE comment preamble so reverse proxies (Cloudflare / Nginx / Render / mobile carriers)
+        // immediately flush their initial response buffer instead of holding short streams until res.end().
+        res.write(`: ${" ".repeat(2048)}\n\n`);
+        flushSseSocket();
         writeSseEvent({
           type: "meta",
           user_message_id: insertedUserMessageId,
@@ -5658,52 +6047,142 @@ app.post(
         startHeartbeat();
       };
 
-      if (isImageRequest && userContent) {
-        log.info(`STEP3 Media Intent: IMAGE generation for prompt="${userContent.slice(0, 50)}..."`);
+      const shouldRouteMedia = Boolean(
+        userContent &&
+          shouldInvokeMultilingualMediaRouter({
+            userMessage: userContent,
+            recentMessages: recentMediaTurns,
+            lastMediaPrompt: priorMediaCtx?.lastMediaPrompt,
+            lastMediaType: priorMediaCtx?.lastMediaType,
+            forcedMediaType,
+            hasAttachment: hasAttachment || Boolean(req.body?.voice_mode),
+            signal,
+          })
+      );
+
+      let routedMediaDecision: Awaited<ReturnType<typeof runUnifiedMultilingualMediaRouter>> | null =
+        null;
+      if (shouldRouteMedia) {
+        resetWatchdog(REQUEST_WATCHDOG_MS);
+        routedMediaDecision = await runUnifiedMultilingualMediaRouter({
+          userMessage: userContent,
+          recentMessages: recentMediaTurns,
+          lastMediaPrompt: priorMediaCtx?.lastMediaPrompt,
+          lastMediaType: priorMediaCtx?.lastMediaType,
+          forcedMediaType,
+          hasAttachment: hasAttachment || Boolean(req.body?.voice_mode),
+          signal,
+        });
+      }
+
+      const isImageRequest = routedMediaDecision?.mediaType === "image";
+      const isVideoRequest = routedMediaDecision?.mediaType === "video";
+
+      // Ensure full MEDIA_TOKEN_COST quota is available when router detects a multilingual or follow-up media request
+      if ((isImageRequest || isVideoRequest) && !isGuestMode && user.authenticated && preflightQuota) {
+        activeQuotaModelKey = "media";
+        const mediaQuotaCheck = checkTokenQuotaPreFlight(preflightQuota, {
+          modelKey: "media",
+          requiredTokens: MEDIA_TOKEN_COST,
+        });
+        if (!res.headersSent) {
+          res.setHeader("X-Axioma-Remaining-Tokens", String(mediaQuotaCheck.remainingTokens));
+        }
+        if (!mediaQuotaCheck.allowed) {
+          stopHeartbeat();
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          return res.status(429).json({
+            success: false,
+            code: "QUOTA_EXCEEDED",
+            message: "Kuota token harian Anda telah habis.",
+            error: "Kuota token harian Anda telah habis.",
+            unit: mediaQuotaCheck.unit,
+            plan: mediaQuotaCheck.plan,
+            dailyLimit: mediaQuotaCheck.dailyLimit,
+            usedTokens: mediaQuotaCheck.usedTokens,
+            remainingTokens: mediaQuotaCheck.remainingTokens,
+            bonusTokens: mediaQuotaCheck.bonusTokens,
+            usagePercent: mediaQuotaCheck.usagePercent,
+            promptTokensUsed: mediaQuotaCheck.promptTokensUsed,
+            completionTokensUsed: mediaQuotaCheck.completionTokensUsed,
+            requiredTokens: mediaQuotaCheck.requiredTokens,
+            resetAt: mediaQuotaCheck.resetAt,
+          });
+        }
+      }
+
+      const isMediaClarification = Boolean(
+        routedMediaDecision?.mediaType === "none" &&
+          routedMediaDecision.needsClarification &&
+          routedMediaDecision.assistantReply
+      );
+
+      if (isMediaClarification && routedMediaDecision) {
+        log.info(
+          `STEP3 Media Router: subjectless media request -> returning clarifying question (lang=${routedMediaDecision.detectedLanguage})`
+        );
+        aiResponseText = routedMediaDecision.assistantReply;
+        mediaDetectedLanguage = routedMediaDecision.detectedLanguage;
+        if (wantsStream) {
+          ensureSseStreamStarted();
+          streamedTextSoFar = aiResponseText;
+          writeSseEvent({
+            type: "chunk",
+            text: aiResponseText,
+            detectedLanguage: mediaDetectedLanguage,
+            ai_message_id: preGeneratedAiMsgId,
+          });
+        }
+      } else if (isImageRequest && routedMediaDecision && userContent) {
+        log.info(
+          `STEP3 Media Router: IMAGE generation (lang=${routedMediaDecision.detectedLanguage}) title="${routedMediaDecision.mediaTitle}" mediaPrompt="${routedMediaDecision.mediaPrompt.slice(0, 70)}..."`
+        );
         modelUsed = "gemini-imagen-flux";
 
         if (wantsStream) {
           ensureSseStreamStarted();
           writeSseEvent({
             type: "status",
-            text: "Membuat gambar sesuai permintaan...",
+            mediaType: "image",
+            text: "Rendering visual...",
           });
         }
 
-        // 1. Strict visual prompt translation with safe fallback to original user message
-        resetWatchdog(REQUEST_WATCHDOG_MS);
-        let strictPrompt = userContent;
-        try {
-          const translated = await buildStrictVisualPrompt(userContent, "image");
-          if (translated && translated.trim()) {
-            strictPrompt = translated.trim();
-          }
-        } catch (promptErr: any) {
-          console.error(
-            "[POST /api/chats/message] buildStrictVisualPrompt(image) failed, falling back to original message:",
-            promptErr
-          );
-          log.error("STEP3 IMAGE buildStrictVisualPrompt failed; using original userContent", promptErr);
-          strictPrompt = userContent;
-        }
-
-        // 2. Generate image with safe error handling so SSE/JSON contract is never broken abruptly
+        // Dispatch ONLY clean `mediaPrompt` to the image generator (never raw conversational text or assistantReply)
         resetWatchdog(REQUEST_WATCHDOG_MS);
         try {
-          const imgResult = await generateMediaImage(userContent, strictPrompt);
+          const imgResult = await generateMediaImage(routedMediaDecision.mediaPrompt, {
+            originalPrompt: userContent,
+          });
           if (!imgResult?.url) {
-            throw new Error("Generator gambar tidak mengembalikan URL gambar yang valid.");
+            throw new Error("Image generator returned an empty image URL.");
           }
-          mediaRevisedPrompt = imgResult.revisedPrompt || strictPrompt;
+          mediaPromptClean = imgResult.mediaPrompt || routedMediaDecision.mediaPrompt;
+          mediaRevisedPrompt = imgResult.revisedPrompt || mediaPromptClean;
+          mediaDetectedLanguage = routedMediaDecision.detectedLanguage;
+          mediaAssistantReply =
+            routedMediaDecision.assistantReply ||
+            buildLocalizedMediaFallbackReply(routedMediaDecision.detectedLanguage, "image", "ok");
           mediaImageUrl = imgResult.url;
           mediaResultType = "image";
+
           const cleanedSubj =
-            (cleanUserPrompt(userContent) || "Gambar Visual")
+            (routedMediaDecision.mediaTitle || "Visual Studio")
               .replace(/[\r\n\[\]]+/g, " ")
-              .trim() || "Gambar Visual";
+              .trim()
+              .slice(0, 80) || "Visual Studio";
           mediaResultTitle = cleanedSubj;
 
-          aiResponseText = `Berikut visualisasi untuk permintaan Anda:\n\n![${cleanedSubj}](${imgResult.url})`;
+          aiResponseText = `${mediaAssistantReply}\n\n![${cleanedSubj}](${imgResult.url})`;
+
+          chatMediaContextMap.set(trimmedChatId, {
+            lastMediaType: "image",
+            lastMediaPrompt: mediaPromptClean,
+            detectedLanguage: mediaDetectedLanguage,
+            lastMediaUrl: imgResult.url,
+            messageId: preGeneratedAiMsgId,
+            updatedAt: Date.now(),
+          });
 
           if (wantsStream) {
             writeSseEvent({
@@ -5712,7 +6191,10 @@ app.post(
               imageUrl: imgResult.url,
               url: imgResult.url,
               mediaTitle: cleanedSubj,
+              mediaPrompt: mediaPromptClean,
               revisedPrompt: mediaRevisedPrompt,
+              detectedLanguage: mediaDetectedLanguage,
+              assistantReply: mediaAssistantReply,
               ai_message_id: preGeneratedAiMsgId,
               message_id: preGeneratedAiMsgId,
             });
@@ -5722,7 +6204,10 @@ app.post(
               imageUrl: imgResult.url,
               mediaType: "image",
               mediaTitle: cleanedSubj,
+              mediaPrompt: mediaPromptClean,
               revisedPrompt: mediaRevisedPrompt,
+              detectedLanguage: mediaDetectedLanguage,
+              assistantReply: mediaAssistantReply,
               ai_message_id: preGeneratedAiMsgId,
             });
           }
@@ -5732,54 +6217,69 @@ app.post(
           return sendJson(502, {
             success: false,
             code: "image_gen_failed",
-            error: "Gagal membuat gambar saat ini. Silakan coba lagi beberapa saat.",
+            error: buildLocalizedMediaFallbackReply(
+              routedMediaDecision.detectedLanguage,
+              "image",
+              "error"
+            ),
           });
         }
-      } else if (isVideoRequest && userContent) {
-        log.info(`STEP3 Media Intent: VIDEO generation for prompt="${userContent.slice(0, 50)}..."`);
+      } else if (isVideoRequest && routedMediaDecision && userContent) {
+        log.info(
+          `STEP3 Media Router: VIDEO generation (lang=${routedMediaDecision.detectedLanguage}) mediaPrompt="${routedMediaDecision.mediaPrompt.slice(0, 70)}..." keywords="${routedMediaDecision.searchKeywords}"`
+        );
         modelUsed = "axioma-video-engine";
 
         if (wantsStream) {
           ensureSseStreamStarted();
           writeSseEvent({
             type: "status",
-            text: "Menyiapkan video sesuai permintaan...",
+            mediaType: "video",
+            text: "Rendering video...",
           });
         }
 
-        // 1. Strict visual prompt translation with safe fallback to original user message
-        resetWatchdog(REQUEST_WATCHDOG_MS);
-        let strictPrompt = userContent;
-        try {
-          const translated = await buildStrictVisualPrompt(userContent, "video");
-          if (translated && translated.trim()) {
-            strictPrompt = translated.trim();
-          }
-        } catch (promptErr: any) {
-          console.error(
-            "[POST /api/chats/message] buildStrictVisualPrompt(video) failed, falling back to original message:",
-            promptErr
-          );
-          log.error("STEP3 VIDEO buildStrictVisualPrompt failed; using original userContent", promptErr);
-          strictPrompt = userContent;
-        }
-
-        // 2. Generate video cleanly without unrelated static placeholder fallback
+        // Dispatch ONLY clean `mediaPrompt` (Veo 2) and concise `searchKeywords` (Stock APIs), bound to preGeneratedAiMsgId
         resetWatchdog(REQUEST_WATCHDOG_MS);
         try {
-          const videoResult = await generateMediaVideo(userContent, strictPrompt);
+          const videoResult = await generateMediaVideo(routedMediaDecision.mediaPrompt, {
+            originalPrompt: userContent,
+            searchKeywords: routedMediaDecision.searchKeywords,
+            jobId: preGeneratedAiMsgId,
+            messageId: preGeneratedAiMsgId,
+            chatId: trimmedChatId,
+            userId: user.id,
+            excludeVideoUrl: priorMediaCtx?.lastMediaUrl,
+          });
           const videoUrl = videoResult?.videoUrl?.trim() || "";
-          mediaRevisedPrompt = videoResult?.revisedPrompt || strictPrompt;
+          mediaPromptClean = videoResult?.mediaPrompt || routedMediaDecision.mediaPrompt;
+          mediaRevisedPrompt = videoResult?.revisedPrompt || mediaPromptClean;
+          mediaDetectedLanguage = routedMediaDecision.detectedLanguage;
+          mediaVideoJobId = videoResult?.jobId || preGeneratedAiMsgId;
+
           const cleanedSubj =
-            (cleanUserPrompt(userContent) || "Adegan Video")
+            (routedMediaDecision.mediaTitle || "Video Visual")
               .replace(/[\r\n\[\]]+/g, " ")
-              .trim() || "Adegan Video";
+              .trim()
+              .slice(0, 80) || "Video Visual";
 
           if (videoUrl) {
             mediaVideoUrl = videoUrl;
             mediaResultType = "video";
             mediaResultTitle = cleanedSubj;
-            aiResponseText = `Berikut visualisasi untuk permintaan Anda:\n\n![video:${cleanedSubj}](${videoUrl})`;
+            mediaAssistantReply =
+              routedMediaDecision.assistantReply ||
+              buildLocalizedMediaFallbackReply(routedMediaDecision.detectedLanguage, "video", "ok");
+            aiResponseText = `${mediaAssistantReply}\n\n![video:${cleanedSubj}](${videoUrl})`;
+
+            chatMediaContextMap.set(trimmedChatId, {
+              lastMediaType: "video",
+              lastMediaPrompt: mediaPromptClean,
+              detectedLanguage: mediaDetectedLanguage,
+              lastMediaUrl: videoUrl,
+              messageId: preGeneratedAiMsgId,
+              updatedAt: Date.now(),
+            });
 
             if (wantsStream) {
               writeSseEvent({
@@ -5787,8 +6287,12 @@ app.post(
                 mediaType: "video",
                 videoUrl,
                 url: videoUrl,
+                jobId: mediaVideoJobId,
                 mediaTitle: cleanedSubj,
+                mediaPrompt: mediaPromptClean,
                 revisedPrompt: mediaRevisedPrompt,
+                detectedLanguage: mediaDetectedLanguage,
+                assistantReply: mediaAssistantReply,
                 ai_message_id: preGeneratedAiMsgId,
                 message_id: preGeneratedAiMsgId,
               });
@@ -5796,20 +6300,69 @@ app.post(
                 type: "chunk",
                 text: aiResponseText,
                 videoUrl,
+                jobId: mediaVideoJobId,
                 mediaType: "video",
                 mediaTitle: cleanedSubj,
+                mediaPrompt: mediaPromptClean,
                 revisedPrompt: mediaRevisedPrompt,
+                detectedLanguage: mediaDetectedLanguage,
+                assistantReply: mediaAssistantReply,
+                ai_message_id: preGeneratedAiMsgId,
+              });
+            }
+          } else if (videoResult?.status === "pending" && videoResult.operationName) {
+            mediaResultType = "video";
+            mediaResultTitle = cleanedSubj;
+            mediaAssistantReply =
+              routedMediaDecision.assistantReply ||
+              buildLocalizedMediaFallbackReply(routedMediaDecision.detectedLanguage, "video", "ok");
+            aiResponseText = mediaAssistantReply;
+
+            chatMediaContextMap.set(trimmedChatId, {
+              lastMediaType: "video",
+              lastMediaPrompt: mediaPromptClean,
+              detectedLanguage: mediaDetectedLanguage,
+              messageId: preGeneratedAiMsgId,
+              updatedAt: Date.now(),
+            });
+
+            if (wantsStream) {
+              writeSseEvent({
+                type: "video",
+                status: "pending",
+                mediaType: "video",
+                jobId: mediaVideoJobId,
+                operationName: videoResult.operationName,
+                mediaTitle: cleanedSubj,
+                mediaPrompt: mediaPromptClean,
+                revisedPrompt: mediaRevisedPrompt,
+                detectedLanguage: mediaDetectedLanguage,
+                assistantReply: mediaAssistantReply,
+                ai_message_id: preGeneratedAiMsgId,
+                message_id: preGeneratedAiMsgId,
+              });
+              writeSseEvent({
+                type: "chunk",
+                text: aiResponseText,
+                jobId: mediaVideoJobId,
+                mediaType: "video",
+                mediaPrompt: mediaPromptClean,
+                revisedPrompt: mediaRevisedPrompt,
+                detectedLanguage: mediaDetectedLanguage,
                 ai_message_id: preGeneratedAiMsgId,
               });
             }
           } else {
-            aiResponseText =
-              videoResult?.message ||
-              "Maaf, belum ditemukan video yang cocok dengan permintaan Anda. Coba jelaskan adegan secara lebih spesifik.";
+            aiResponseText = buildLocalizedMediaFallbackReply(
+              routedMediaDecision.detectedLanguage,
+              "video",
+              "video_not_found"
+            );
             if (wantsStream) {
               writeSseEvent({
                 type: "chunk",
                 text: aiResponseText,
+                detectedLanguage: mediaDetectedLanguage,
                 ai_message_id: preGeneratedAiMsgId,
               });
             }
@@ -5820,7 +6373,11 @@ app.post(
           return sendJson(502, {
             success: false,
             code: "video_gen_failed",
-            error: "Gagal menyiapkan video saat ini. Silakan coba lagi beberapa saat.",
+            error: buildLocalizedMediaFallbackReply(
+              routedMediaDecision.detectedLanguage,
+              "video",
+              "error"
+            ),
           });
         }
       } else {
@@ -5833,30 +6390,8 @@ app.post(
             : dynamicSystemInstruction;
 
           if (wantsStream) {
-            // Send SSE headers & meta event immediately, and start 15s heartbeat interval immediately (#1)
-            if (!sseStarted && !res.headersSent) {
-              sseStarted = true;
-              res.status(200);
-              res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-              res.setHeader("Cache-Control", "no-cache, no-transform");
-              res.setHeader("Connection", "keep-alive");
-              res.setHeader("X-Accel-Buffering", "no");
-              res.flushHeaders?.();
-              // Emit authoritative UUIDs immediately on stream start so frontend has real IDs right away (#4)
-              res.write(
-                `data: ${JSON.stringify({
-                  type: "meta",
-                  user_message_id: insertedUserMessageId,
-                  ai_message_id: preGeneratedAiMsgId,
-                  message_id: preGeneratedAiMsgId,
-                  agent_id: agentProfile.id,
-                  agent_name: agentProfile.label,
-                  chat: { id: trimmedChatId, title: chatTitle },
-                })}\n\n`
-              );
-              // Start heartbeat timer immediately so ": ping\n\n" is sent every 15s while waiting for first chunk
-              startHeartbeat();
-            }
+            // Send anti-buffering SSE headers, 2 KB proxy preamble, & meta event immediately (#1)
+            ensureSseStreamStarted();
 
             const result = await generateWithFallbackAndRetry(
               geminiContents,
@@ -5868,11 +6403,13 @@ app.post(
                 // Extend request watchdog on every streamed chunk so active streams never time out (#5)
                 resetWatchdog(STREAM_WATCHDOG_EXTENSION_MS);
 
-                if (sseStarted && !res.writableEnded && !clientDisconnected) {
-                  res.write(`data: ${JSON.stringify({ type: "chunk", text: chunkText })}\n\n`);
-                }
+                writeSseEvent({ type: "chunk", text: chunkText });
               },
-              combinedSystemInstruction
+              combinedSystemInstruction,
+              {
+                customChain: routedModel.modelChain,
+                thinkingMode,
+              }
             );
             aiResponseText = result.text;
             modelUsed = result.modelUsed;
@@ -5891,7 +6428,11 @@ app.post(
               log,
               agentProfile,
               undefined,
-              combinedSystemInstruction
+              combinedSystemInstruction,
+              {
+                customChain: routedModel.modelChain,
+                thinkingMode,
+              }
             );
             aiResponseText = result.text;
             modelUsed = result.modelUsed;
@@ -5957,12 +6498,17 @@ app.post(
 
           if (aiError instanceof AiGenerationError) {
             log.error(
-              `STEP3 Gemini failed (${aiError.kind}, status=${aiError.httpStatus}): ${aiError.message}`
+              `STEP3 Gemini failed (${aiError.kind}, status=${aiError.httpStatus}): ${aiError.message}${
+                aiError.debugReason ? ` [cause: ${aiError.debugReason}]` : ""
+              }`
             );
             return sendJson(aiError.httpStatus, {
               success: false,
               code: aiError.kind,
               error: aiError.message,
+              ...(!IS_PRODUCTION && aiError.debugReason
+                ? { debugReason: aiError.debugReason }
+                : {}),
             });
           }
           throw aiError;
@@ -6030,12 +6576,6 @@ app.post(
       stageTimings.decisionCount = decisionCount;
       stageTimings.estimatedInputChars = estimatedInputChars;
       log.info(`TIMINGS ${JSON.stringify(stageTimings)}`);
-      const routedModel = selectModel({
-        thinkingMode,
-        intent: detectedIntent,
-        language,
-        messageLength: rawMessageText.length,
-      });
       recordFeatureMetric({
         feature: "chat_message",
         model: modelUsed || routedModel.selectedModel,
@@ -6073,7 +6613,7 @@ app.post(
       // Step 4b: Record real (or fallback-estimated) token usage for authenticated users
       if (user.authenticated && !isGuestMode) {
         const usedDirectMedia = Boolean(
-          (isImageRequest || isVideoRequest) && (mediaImageUrl || mediaVideoUrl)
+          mediaResultType && (mediaImageUrl || mediaVideoUrl || mediaVideoJobId)
         );
         if (usedDirectMedia) {
           const mediaPromptEst = Math.min(
@@ -6117,9 +6657,13 @@ app.post(
       const mediaMetaFields = {
         ...(mediaImageUrl ? { imageUrl: mediaImageUrl } : {}),
         ...(mediaVideoUrl ? { videoUrl: mediaVideoUrl } : {}),
+        ...(mediaVideoJobId ? { jobId: mediaVideoJobId } : {}),
         ...(mediaResultType ? { mediaType: mediaResultType } : {}),
         ...(mediaResultTitle ? { mediaTitle: mediaResultTitle } : {}),
+        ...(mediaPromptClean ? { mediaPrompt: mediaPromptClean } : {}),
         ...(mediaRevisedPrompt ? { revisedPrompt: mediaRevisedPrompt } : {}),
+        ...(mediaDetectedLanguage ? { detectedLanguage: mediaDetectedLanguage } : {}),
+        ...(mediaAssistantReply ? { assistantReply: mediaAssistantReply } : {}),
         ...(tokenQuotaSummary
           ? {
               unit: tokenQuotaSummary.unit,

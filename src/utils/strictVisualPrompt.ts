@@ -1,58 +1,104 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
-import { callGeminiWithFallback, getModelChain } from "../geminiModels";
 import {
-  getFastGeminiModel,
+  callGeminiWithFallback,
+  generateGeminiContent,
+  getGeminiApiKey,
+  getOmniModelChain,
+  resolveThinkingConfig,
+} from "../geminiModels";
+import {
   isFallbackProviderConfigured,
   callOpenAiCompatibleFallback,
 } from "../services/modelRouter";
 
-let cachedGenAI: GoogleGenerativeAI | null = null;
-let cachedGeminiKey = "";
-
-function getGeminiApiKey(): string {
-  return (process.env.GEMINI_API_KEY || "").trim();
-}
-
-function getGenAI(): GoogleGenerativeAI | null {
-  const key = getGeminiApiKey();
-  if (!key) return null;
-  if (!cachedGenAI || cachedGeminiKey !== key) {
-    cachedGeminiKey = key;
-    cachedGenAI = new GoogleGenerativeAI(key);
-  }
-  return cachedGenAI;
-}
-
 /**
- * Resolves the fast engine model via Model Router (`ENGINE_FAST` env override -> `getFastGeminiModel()`).
+ * Resolves the fast engine model via official Omni chain (`ENGINE_FAST` env override -> `getOmniModelChain()`).
  */
 function resolveFastEngineChain(): string[] {
-  const fastModel = (process.env.ENGINE_FAST || "").trim() || getFastGeminiModel();
-  const baseChain = getModelChain();
-  return [fastModel, ...baseChain.filter((m) => m !== fastModel)];
+  const customFast = (process.env.ENGINE_FAST || "").trim();
+  const omni = getOmniModelChain();
+  return customFast ? [customFast, ...omni.filter((m) => m !== customFast)] : omni;
 }
 
+const COMMAND_AND_PARTICLE_WORDS = new Set([
+  // Greetings, politeness, conversational particles & pronouns
+  "halo", "hai", "hi", "hei", "hey", "bro", "kak", "min", "bang", "mas", "mbak", "gan", "sis",
+  "tolong", "tolongin", "coba", "cobain", "boleh", "bisa", "minta", "mau", "ingin", "pengen",
+  "pingin", "dong", "donk", "dng", "ya", "yaa", "yah", "yuk", "yuks", "nih", "deh", "sih",
+  "lah", "kan", "aja", "saja", "dulu", "sekarang", "lagi", "plis", "please", "pls", "plz",
+  "can", "could", "would", "you", "me", "my", "for", "i", "want", "need", "to", "let", "lets",
+  "us", "now", "aku", "saya", "gue", "gua", "gw", "kita", "kami", "kamu", "anda", "lu", "lo",
+  "sampeyan", "kulo", "abdi", "anjeun", "rek", "lur", "atuh", "punten", "tulung", "mangga",
+  // Generic creation verbs & generic medium nouns
+  "buat", "buatkan", "buatin", "membuat", "bikin", "bikinkan", "bikinin", "membikin",
+  "gambarin", "gambari", "gambarkan", "menggambar", "lukis", "lukiskan", "melukis",
+  "fotokan", "fotoin", "desain", "desainkan", "desainin", "rancang", "rancangkan",
+  "videokan", "animasikan", "ciptakan", "hadirkan", "tampilkan", "kasih", "beri", "berikan",
+  "generate", "create", "make", "draw", "paint", "render", "design", "produce", "show", "give",
+  "gawekno", "gawe", "nggawe", "nyieun", "pangnyieunkeun",
+  "sebuah", "satu", "suatu", "beberapa", "a", "an", "the", "some", "any", "of", "about",
+  "bertema", "tentang", "berupa", "gambar", "gmbr", "gmb", "foto", "fto", "poto",
+  "ilustrasi", "lukisan", "visual", "visualisasi", "image", "images", "photo", "picture",
+  "pic", "illustration", "artwork", "drawing", "painting", "video", "vidio", "klip",
+  "clip", "footage", "animasi", "animation", "something", "anything", "sesuatu",
+]);
+
 /**
- * Removes Indonesian/English conversational command prefixes and storyboard labels
- * while keeping 100% of the visual scene details intact.
+ * Safely extracts only meaningful visual subject tokens when LLM fallback is needed.
+ * Unlike rigid prefix regexes, this NEVER leaves behind stray conversational particles
+ * such as "dong", "ya", "yuk", "coba", or "please", and returns `""` when no concrete
+ * visual subject exists in the message.
  */
 export function stripVisualCommandPrefix(rawMessage: string): string {
-  let cleaned = (rawMessage || "").trim();
-  cleaned = cleaned.replace(/^\[mode:\s*(gambar|image|foto|visual|video|animasi|klip)\]\s*:?/i, "");
-  cleaned = cleaned.replace(
-    /^(?:(?:halo|hai|hi|hei)\s*,?\s*)?(?:(?:tolong|coba|boleh|bisa(?:\s+tolong)?|please|can\s+you)\s+(?:kamu\s+)?)?(?:(?:aku|saya|gue|gua)\s+(?:mau|ingin|minta)\s+(?:kamu\s+)?)?(?:buatin|buatkan|buat|bikin|bikinin|generate|create|draw|render|ciptakan|hadirkan|lukiskan|lukis|gambarkan|gambarin|gambari|fotokan|desainkan|desainin|desain|rancangkan|animasikan|videokan)\s+(?:dong\s+|saya\s+|aku\s+|gue\s+|me\s+)?(?:sebuah\s+|satu\s+|a\s+|an\s+)?(?:animasi\s+video|video\s+animasi|klip\s+video|video\s+klip|foto|gambar|ilustrasi|lukisan|visual|image|photo|picture|artwork|wallpaper|video|animasi|klip)?\s*(?:of\s+|about\s+|bertema\s+|dengan\s+tema\s+|tentang\s+|dari\s+|berupa\s+|:\s*)?/i,
-    ""
-  );
-  cleaned = cleaned.replace(
-    /^(?:gambar|foto|ilustrasi|lukisan|video|animasi\s+video)\s*(?:bertema|dengan\s+tema|tentang|dari|:)\s*/i,
-    ""
-  );
-  cleaned = cleaned
+  const withoutMode = (rawMessage || "")
+    .trim()
+    .replace(/^\[mode:\s*[^\]]+\]\s*:?/i, "")
     .replace(/\b(characters|character|camera|visual|visual\s+prompt|video\s+prompt|scene|duration|prompt)\s*:\s*/gi, "")
     .replace(/\s+/g, " ")
     .trim();
 
-  return cleaned || rawMessage.trim();
+  if (!withoutMode) return "";
+
+  // Preserve quoted literals intact while checking whether non-filler subject tokens exist
+  const quotedMatches = withoutMode.match(/"[^"]+"/g) || [];
+  const plainTokens = withoutMode
+    .replace(/"[^"]+"/g, " ")
+    .toLowerCase()
+    .replace(/[.,!?;:()\[\]{}]+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const meaningfulTokens = plainTokens.filter((tok) => !COMMAND_AND_PARTICLE_WORDS.has(tok));
+  if (meaningfulTokens.length === 0 && quotedMatches.length === 0) {
+    return "";
+  }
+
+  // Trim leading/trailing command & particle words token-by-token so inner prepositions/subjects stay intact
+  const rawWords = withoutMode.split(/\s+/);
+  let start = 0;
+  let end = rawWords.length - 1;
+
+  const normalizeEdgeWord = (w: string) =>
+    w.toLowerCase().replace(/^[^a-z0-9\u00c0-\uffff"]+|[^a-z0-9\u00c0-\uffff"]+$/gi, "");
+
+  while (start <= end) {
+    const w = normalizeEdgeWord(rawWords[start]);
+    if (!w || (!w.includes('"') && COMMAND_AND_PARTICLE_WORDS.has(w))) {
+      start++;
+    } else {
+      break;
+    }
+  }
+
+  while (end >= start) {
+    const w = normalizeEdgeWord(rawWords[end]);
+    if (!w || (!w.includes('"') && COMMAND_AND_PARTICLE_WORDS.has(w))) {
+      end--;
+    } else {
+      break;
+    }
+  }
+
+  return start <= end ? rawWords.slice(start, end + 1).join(" ").trim() : "";
 }
 
 const REAL_PHOTO_STYLE_REGEX =
@@ -69,16 +115,25 @@ function wantsNaturalPhotographyStyle(userMessage: string): boolean {
 }
 
 function sanitizeTranslatedPrompt(rawOutput: string): string {
-  return rawOutput
+  let cleaned = rawOutput
     .trim()
     .replace(/^```(?:text|txt|markdown|prompt)?\s*/i, "")
     .replace(/\s*```$/i, "")
-    .replace(/^["'`]+|["'`]+$/g, "")
     .replace(/^(?:here\s+is\s+[^:]*:|visual\s+prompt\s*:|prompt\s*:)\s*/i, "")
     .replace(/\b(characters|character|camera|visual|scene|prompt)\s*:\s*/gi, "")
-    .replace(/[\r\n]+/g, " ")
+    .replace(/[\r\n\t]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+
+  // Only strip wrapping quotes if the ENTIRE paragraph was wrapped and there are no inner text quotes
+  if (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.slice(1, -1).indexOf('"') === -1) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.slice(1, -1).indexOf("'") === -1))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
 }
 
 function applyPhotoStyleIfRequested(prompt: string, originalMessage: string): string {
@@ -107,11 +162,12 @@ function buildTranslatorSystemInstruction(type: "image" | "video"): string {
 Your ONLY job is to translate the user's request into ONE single, clean English visual prompt paragraph with 100% strict fidelity.
 
 STRICT RULES:
-1. Preserve 100% of EVERY detail requested by the user: main subject(s), exact count/number of objects or people, facial expression, pose/action, clothing/accessories, exact colors, text on signs/posters if requested, setting/location/background, camera angle/framing, and requested visual style (realistic photo, anime, 3D, minimalist, oil painting, etc.).
-2. FORBIDDEN: Do NOT replace or change the subject, do NOT omit any user-specified detail, do NOT change colors/counts/gender, and do NOT invent or add random objects, characters, or elements that the user did not ask for.
-3. Strip all conversational filler and command words (e.g. "tolong buatin foto", "aku mau", "bikinin dong", "please generate an image of") so ONLY the pure visual scene description remains.
-4. If the user asks for a real photo or portrait ("foto", "potret", "realistis", "photo", "portrait") without specifying cartoon/anime/3D/illustration/logo, include natural photography cues: "photorealistic, natural lighting, sharp focus" without changing any scene content.${videoExtra}
-5. Output ONLY ONE plain English paragraph (no quotes, no markdown, no bullet points, no prefixes like "Prompt:", "Scene:", or "Characters:").`;
+1. Understand the user's request from ANY language (Indonesian, English, Javanese, Sundanese, Japanese, Korean, Arabic, Mandarin, slang, or typos) and preserve 100% of EVERY detail: main subject(s), exact count/number of objects or people, facial expression, pose/action, clothing/accessories, exact colors, cultural/regional authenticity (e.g. Indonesian batik, warung, Joglo, Japanese torii gate), setting/location/background, time of day, lighting, camera angle/framing, and requested visual style.
+2. EXACT TEXT IN VISUALS: If the user asks for specific text, signage, brand name, or title to appear inside the visual, KEEP THAT EXACT TEXT VERBATIM in the user's original language, script, and spelling inside double quotes "" (e.g. featuring the exact text "Kopi Senja"). NEVER translate text meant to appear inside the image/video.
+3. FORBIDDEN: Do NOT replace or Westernize cultural subjects, do NOT omit any user-specified detail, do NOT change colors/counts/gender, and do NOT invent random objects or elements that the user did not ask for.
+4. Strip all conversational filler and command words in every language ("tolong buatin", "bikinin", "create an image of", "generate video", "作って", "만들어줘", "ارسم", etc.) so ONLY the pure English visual scene description remains.
+5. If the user asks for a real photo or portrait ("foto", "potret", "realistis", "photo", "portrait", "写真", "사진") without specifying cartoon/anime/3D/illustration/logo, include natural photography cues: "photorealistic, natural lighting, sharp focus" without changing any scene content.${videoExtra}
+6. Output ONLY ONE single-line English visual description paragraph (no markdown, no bullet points, no prefixes like "Prompt:" or "Scene:").`;
 }
 
 /**
@@ -131,30 +187,26 @@ export async function buildStrictVisualPrompt(
   }
 
   const systemInstruction = buildTranslatorSystemInstruction(type);
-  const aiClient = getGenAI();
 
-  if (aiClient) {
+  if (getGeminiApiKey()) {
     try {
       const fastChain = resolveFastEngineChain();
       const { result } = await callGeminiWithFallback(
         async (modelName, signal) => {
-          const model = aiClient.getGenerativeModel({
+          const thinkingConfig = resolveThinkingConfig(modelName, { thinkingMode: "quick" });
+          const response = await generateGeminiContent({
             model: modelName,
-            systemInstruction,
-            generationConfig: {
+            contents: rawInput,
+            config: {
+              systemInstruction,
               temperature: 0.15,
               maxOutputTokens: 256,
+              abortSignal: signal,
+              ...(thinkingConfig ? { thinkingConfig } : {}),
             },
           });
 
-          const response = await model.generateContent(
-            {
-              contents: [{ role: "user", parts: [{ text: rawInput }] }],
-            },
-            { signal }
-          );
-
-          return sanitizeTranslatedPrompt(response.response.text() || "");
+          return sanitizeTranslatedPrompt(response.text || "");
         },
         {
           customChain: fastChain,

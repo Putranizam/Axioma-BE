@@ -50,14 +50,16 @@ export interface ReplyAssistantResult {
 }
 
 const LANGUAGE_LABELS: Record<LanguageCode, string> = {
-  auto: "Sesuai bahasa masukan pengguna (default Bahasa Indonesia natural)",
+  auto: "Ikuti persis bahasa dan gaya bicara dari teks masukan terbaru pengguna (jangan paksa Bahasa Indonesia bila masukan berbahasa lain)",
   id: "Bahasa Indonesia yang natural",
   "jv-ngoko": "Bahasa Jawa Ngoko yang natural dan akrab",
   "jv-krama": "Bahasa Jawa Krama Alus / Krama Inggil yang sopan",
   su: "Bahasa Sunda yang natural dan sopan",
   en: "Natural English",
-  ja: "Bahasa Jepang yang natural",
-  ar: "Bahasa Arab yang natural",
+  ja: "Natural Japanese (日本語)",
+  ko: "Natural Korean (한국어)",
+  ar: "Natural Arabic (العربية)",
+  zh: "Natural Mandarin Chinese (中文)",
 };
 
 const EDIT_ACTION_INSTRUCTIONS: Record<EditSelectionAction, string> = {
