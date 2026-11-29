@@ -362,14 +362,14 @@ export function normalizeInfographicData(
   }
   const defaultHighlights: InfographicHighlight[] = isEn
     ? [
-        { value: "Core", label: "Key concepts & definitions" },
-        { value: "Impact", label: "Main factors & signs" },
-        { value: "Action", label: "Practical next steps" },
+        { value: "Primary", label: `Main scope of ${title}` },
+        { value: "Focus", label: "Essential details & structure" },
+        { value: "Outcome", label: "Key takeaways & results" },
       ]
     : [
-        { value: "Konsep", label: "Pemahaman dasar & inti topik" },
-        { value: "Faktor", label: "Penyebab & indikator utama" },
-        { value: "Langkah", label: "Tindakan & pencegahan praktis" },
+        { value: "Utama", label: `Inti pembahasan ${title}` },
+        { value: "Fokus", label: "Poin penting & struktur materi" },
+        { value: "Hasil", label: "Sasaran & kesimpulan utama" },
       ];
   while (highlights.length < 3) {
     highlights.push(defaultHighlights[highlights.length]!);
@@ -402,76 +402,76 @@ export function normalizeInfographicData(
     ? [
         {
           icon: "info",
-          heading: "Core Definition",
+          heading: "Overview",
           points: [
-            `Understanding the fundamentals of ${title}`,
-            "Primary mechanisms and structure",
-            "Why this topic matters in daily life",
+            `Core principles and fundamentals of ${title}`,
+            "Primary mechanisms and components involved",
+            "Why this topic is relevant and important",
           ],
         },
         {
           icon: "alert",
-          heading: "Key Factors & Risks",
+          heading: "Key Factors",
           points: [
-            "Primary triggers and contributing elements",
-            "Common signs to recognize early",
-            "Misconceptions to avoid",
+            "Primary drivers and contributing elements",
+            "Common indicators to watch for",
+            "Frequent misconceptions to avoid",
           ],
         },
         {
           icon: "shield",
-          heading: "Prevention & Best Practices",
+          heading: "Best Practices",
           points: [
-            "Consistent daily habits that make a difference",
-            "Evidence-based approaches for better outcomes",
-            "Regular monitoring and evaluation",
+            "Consistent habits that support optimal outcomes",
+            "Evidence-informed approaches for better results",
+            "Ongoing monitoring and periodic evaluation",
           ],
         },
         {
           icon: "check",
-          heading: "Actionable Steps",
+          heading: "Practical Steps",
           points: [
-            "Start with simple, measurable improvements",
-            "Track progress and adjust when needed",
-            "Consult trusted references or specialists",
+            "Begin with realistic, measurable improvements",
+            "Track progress and adjust as needed",
+            "Consult reliable sources or domain specialists",
           ],
         },
       ]
     : [
         {
           icon: "info",
-          heading: "Pengertian & Konsep Dasar",
+          heading: "Gambaran Umum",
           points: [
-            `Memahami prinsip utama dari ${title}`,
+            `Prinsip dan dasar-dasar utama mengenai ${title}`,
             "Komponen dan mekanisme kerja yang terlibat",
-            "Mengapa topik ini penting untuk dipahami",
+            "Mengapa topik ini relevan dan penting",
           ],
         },
         {
           icon: "alert",
-          heading: "Faktor & Indikator Utama",
+          heading: "Faktor Utama",
           points: [
-            "Pemicu atau faktor risiko yang paling sering ditemui",
-            "Tanda-tanda awal yang perlu dikenali sejak dini",
-            "Kesalahan umum yang sebaiknya dihindari",
+            "Pemicu utama dan faktor-faktor yang berkontribusi",
+            "Indikator umum yang perlu diperhatikan",
+            "Kesalahpahaman yang sering terjadi",
           ],
         },
         {
           icon: "shield",
-          heading: "Pencegahan & Pengelolaan",
+          heading: "Praktik Terbaik",
           points: [
             "Kebiasaan konsisten yang mendukung hasil optimal",
-            "Pendekatan terukur berdasarkan praktik terbaik",
-            "Pemantauan berkala untuk menjaga kestabilan",
+            "Pendekatan berbasis bukti untuk hasil lebih baik",
+            "Pemantauan dan evaluasi berkala",
           ],
         },
         {
           icon: "check",
-          heading: "Langkah Praktis",
+          heading: "Langkah Konkret",
           points: [
-            "Mulai dari perubahan kecil yang realistis",
-            "Evaluasi perkembangan secara rutin",
-            "Konsultasikan ke ahli atau rujukan tepercaya",
+            "Mulai dengan perubahan realistis dan terukur",
+            "Pantau perkembangan dan sesuaikan bila perlu",
+            "Konsultasikan ke sumber terpercaya atau pakar",
           ],
         },
       ];
@@ -559,6 +559,105 @@ function renderTspans(
     )
     .join("");
   return `<text ${attrs}>${tspans}</text>`;
+}
+
+const COMMAND_LEAK_REGEX =
+  /\b(kamu|tolong|buatkan|buatin|bikin|bikinin|gaskan|infografisnya|sekarang|sesuai\s+dengan|dong|please|create\s+an?\s+infographic|make\s+me)\b/i;
+
+/**
+ * Returns true if `text` contains chat-command phrasing or >= 50% significant word overlap
+ * with the raw user prompt (indicating the model echoed the command instead of topic facts).
+ */
+export function containsCommandLeak(text: string, rawUserMessage: string): boolean {
+  const cleanText = String(text || "").trim();
+  if (!cleanText) return false;
+  if (COMMAND_LEAK_REGEX.test(cleanText)) return true;
+
+  const cleanUser = String(rawUserMessage || "").trim();
+  if (!cleanUser) return false;
+
+  const stopWords = new Set([
+    "yang",
+    "dan",
+    "di",
+    "ke",
+    "dari",
+    "untuk",
+    "dengan",
+    "adalah",
+    "atau",
+    "ini",
+    "itu",
+    "the",
+    "a",
+    "an",
+    "is",
+    "of",
+    "in",
+    "to",
+    "and",
+    "or",
+  ]);
+  const sig = (s: string) =>
+    s
+      .toLowerCase()
+      .split(/[^a-z0-9]+/i)
+      .filter((w) => w.length > 3 && !stopWords.has(w));
+
+  const userWords = new Set(sig(cleanUser));
+  if (userWords.size === 0) return false;
+
+  const textWords = sig(cleanText);
+  if (textWords.length === 0) return false;
+
+  const matches = textWords.filter((w) => userWords.has(w)).length;
+  return matches / userWords.size >= 0.5;
+}
+
+/**
+ * Strips any leaked user-command phrasing from key infographic text fields,
+ * replacing affected fields with clean factual sentences from `conversationContext` when available.
+ */
+export function sanitizeInfographicText(
+  data: InfographicData,
+  rawUserMessage: string,
+  conversationContext: string
+): InfographicData {
+  const contextSentences = String(conversationContext || "")
+    .split(/[.!?\n;]+/)
+    .map((s) => s.replace(/^[-*•\d.)\s]+/, "").trim())
+    .filter(
+      (s) =>
+        s.length > 16 &&
+        s.length < 160 &&
+        !containsCommandLeak(s, rawUserMessage)
+    );
+
+  let sentenceCursor = 0;
+  const cleanField = (value: string, field: "title" | "subtitle" | "summary" | "takeaway"): string => {
+    let text = String(value || "").trim();
+    if (field === "title") {
+      text = text.replace(/^infografis\s+(tentang\s+)?/i, "").trim();
+    }
+    if (!containsCommandLeak(text, rawUserMessage)) {
+      return text;
+    }
+    const replacement = contextSentences[sentenceCursor];
+    if (replacement) {
+      sentenceCursor += 1;
+      return field === "title" ? clampString(replacement, 55, "Ringkasan Topik") : replacement;
+    }
+    const stripped = text.replace(COMMAND_LEAK_REGEX, "").replace(/\s+/g, " ").trim();
+    return stripped || (field === "title" ? "Ringkasan Topik" : "Ringkasan informasi utama");
+  };
+
+  return {
+    ...data,
+    title: cleanField(data.title, "title"),
+    subtitle: cleanField(data.subtitle, "subtitle"),
+    summary: cleanField(data.summary, "summary"),
+    takeaway: cleanField(data.takeaway, "takeaway"),
+  };
 }
 
 /**

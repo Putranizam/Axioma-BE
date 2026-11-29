@@ -145,11 +145,11 @@ export function getGeminiFlashModel(): string {
 }
 
 /**
- * Pro / Critical / Deep model: `GEMINI_PRO_MODEL || GEMINI_PRIMARY_MODEL || GEMINI_FLASH_MODEL || "gemini-3.8-flash"`.
- * If the Pro model returns 404, the fallback chain automatically continues to `GEMINI_FLASH_MODEL`.
+ * Pro / Critical / Deep model: `GEMINI_PRO_MODEL || GEMINI_PRIMARY_MODEL || "gemini-3.1-pro-preview"`.
+ * Falls back to `getGeminiFlashModel()` only via chain, not as inline default.
  */
 export function getGeminiProModel(): string {
-  return readEnvModel("GEMINI_PRO_MODEL", "GEMINI_PRIMARY_MODEL") || getGeminiFlashModel();
+  return readEnvModel("GEMINI_PRO_MODEL", "GEMINI_PRIMARY_MODEL") || "gemini-3.1-pro-preview";
 }
 
 /** Optional lightweight model (`GEMINI_FLASH_LITE_MODEL` / `GEMINI_FAST_MODEL`). Empty when not configured. */
@@ -180,13 +180,15 @@ function dedupeModels(models: string[]): string[] {
 
 /**
  * Pro / Architect / `deep` & `critical` fallback chain (100% env-driven, zero legacy 2.x IDs):
- * `[GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL, GEMINI_FLASH_LITE_MODEL?, ...GEMINI_FALLBACK_MODELS]`
- * — defaults to `["gemini-3.8-flash"]` when nothing is configured.
+ * `[GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL, "gemini-3.7-flash", "gemini-3.5-flash-lite", GEMINI_FLASH_LITE_MODEL?, ...GEMINI_FALLBACK_MODELS]`
+ * — defaults to `["gemini-3.1-pro-preview", "gemini-3.8-flash"]` when nothing is configured.
  */
 export function getProModelChain(): string[] {
   return dedupeModels([
     getGeminiProModel(),
     getGeminiFlashModel(),
+    "gemini-3.7-flash",
+    "gemini-3.5-flash-lite",
     getGeminiFlashLiteModel(),
     ...getEnvFallbackModels(),
     DEFAULT_GEMINI_TEXT_MODEL,
@@ -195,11 +197,13 @@ export function getProModelChain(): string[] {
 
 /**
  * Omni / `quick` / JSON / Media fallback chain (100% env-driven, zero legacy 2.x IDs):
- * `[GEMINI_FLASH_MODEL, GEMINI_FLASH_LITE_MODEL?, ...GEMINI_FALLBACK_MODELS]`.
+ * `[GEMINI_FLASH_MODEL, "gemini-3.7-flash", "gemini-3.5-flash-lite", GEMINI_FLASH_LITE_MODEL?, ...GEMINI_FALLBACK_MODELS]`.
  */
 export function getOmniModelChain(): string[] {
   return dedupeModels([
     getGeminiFlashModel(),
+    "gemini-3.7-flash",
+    "gemini-3.5-flash-lite",
     getGeminiFlashLiteModel(),
     ...getEnvFallbackModels(),
     DEFAULT_GEMINI_TEXT_MODEL,

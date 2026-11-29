@@ -18,6 +18,7 @@ import {
 import {
   normalizeInfographicData,
   renderInfographicSvg,
+  sanitizeInfographicText,
   type InfographicData,
 } from "./services/infographicRenderer";
 import { detectDirectMediaIntent } from "./utils/mediaIntentDetector";
@@ -823,6 +824,7 @@ export async function generateImageWithGemini(
             contents: cleanPrompt,
             config: {
               responseModalities: ["IMAGE", "TEXT"],
+              safetySettings: PERMISSIVE_SAFETY_SETTINGS,
               ...(options?.signal ? { abortSignal: options.signal } : {}),
             },
           });
@@ -2421,49 +2423,60 @@ export interface GeneratedInfographicResult {
   storage: "supabase" | "data-url";
 }
 
-function tryParseInfographicJson(rawText: string): Record<string, unknown> | null {
+function tryParseInfographicJson(rawText: string): {
+  data: Record<string, unknown> | null;
+  error?: string;
+} {
   const cleaned = String(rawText || "")
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/i, "")
     .trim();
-  if (!cleaned) return null;
+  if (!cleaned) return { data: null, error: "Empty response text" };
 
   try {
     const parsed = JSON.parse(cleaned);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
+      return { data: parsed as Record<string, unknown> };
     }
-  } catch {
+    return { data: null, error: "Parsed JSON is not an object" };
+  } catch (err: any) {
     // Try extracting the outermost JSON object
-  }
-
-  const firstBrace = cleaned.indexOf("{");
-  const lastBrace = cleaned.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    try {
-      const sliced = cleaned.slice(firstBrace, lastBrace + 1);
-      const parsed = JSON.parse(sliced);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        const sliced = cleaned.slice(firstBrace, lastBrace + 1);
+        const parsed = JSON.parse(sliced);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return { data: parsed as Record<string, unknown> };
+        }
+      } catch (sliceErr: any) {
+        return {
+          data: null,
+          error: String(sliceErr?.message || err?.message || "Invalid JSON syntax"),
+        };
       }
-    } catch {
-      return null;
     }
+    return {
+      data: null,
+      error: String(err?.message || "Invalid JSON syntax"),
+    };
   }
-  return null;
 }
 
 function buildFallbackInfographicFromText(
   rawText: string,
   title: string,
   topic: string,
-  language: string
+  language: string,
+  conversationContext = ""
 ): InfographicData {
-  const lines = String(rawText || "")
+  const sourceText = String(rawText || "").trim() || String(conversationContext || "").trim();
+  const lines = sourceText
     .replace(/```[\s\S]*?```/g, "")
-    .split(/\r?\n/)
+    .split(/[\r\n;]+/)
     .map((l) => l.replace(/^[-*•\d.)\s]+/, "").trim())
-    .filter((l) => l.length >= 12 && l.length <= 120 && !l.startsWith("{") && !l.startsWith("}"));
+    .filter((l) => l.length >= 10 && l.length <= 130 && !l.startsWith("{") && !l.startsWith("}"));
 
   const summaryCandidate = lines[0] || "";
   const bulletPool = lines.slice(1, 13);
@@ -2472,22 +2485,22 @@ function buildFallbackInfographicFromText(
       ? [
           {
             icon: "info" as const,
-            heading: language.startsWith("en") ? "Core Overview" : "Gambaran Utama",
+            heading: language.startsWith("en") ? "Overview" : "Ringkasan Topik",
             points: bulletPool.slice(0, 3),
           },
           {
             icon: "alert" as const,
-            heading: language.startsWith("en") ? "Key Factors" : "Faktor & Poin Penting",
+            heading: language.startsWith("en") ? "Key Points" : "Poin Utama",
             points: bulletPool.slice(3, 6).length > 0 ? bulletPool.slice(3, 6) : bulletPool.slice(0, 3),
           },
           {
             icon: "shield" as const,
-            heading: language.startsWith("en") ? "Practical Guidance" : "Panduan Praktis",
+            heading: language.startsWith("en") ? "Core Details" : "Rincian Penting",
             points: bulletPool.slice(6, 9).length > 0 ? bulletPool.slice(6, 9) : bulletPool.slice(0, 3),
           },
           {
             icon: "check" as const,
-            heading: language.startsWith("en") ? "Key Actions" : "Langkah Utama",
+            heading: language.startsWith("en") ? "Next Actions" : "Tindak Lanjut",
             points: bulletPool.slice(9, 12).length > 0 ? bulletPool.slice(9, 12) : bulletPool.slice(0, 3),
           },
         ]
@@ -2496,7 +2509,7 @@ function buildFallbackInfographicFromText(
   return normalizeInfographicData(
     {
       title,
-      subtitle: topic,
+      subtitle: summaryCandidate || topic,
       ...(summaryCandidate ? { summary: summaryCandidate } : {}),
       ...(sections ? { sections } : {}),
     },
@@ -2520,9 +2533,13 @@ export async function generateInfographicWithGemini(params: {
   language?: string;
   layout?: string;
   signal?: AbortSignal;
+  rawUserMessage?: string;
+  conversationContext?: string;
 }): Promise<GeneratedInfographicResult> {
   const title = sanitizeCleanMediaPrompt(params.title || "").slice(0, 140) || "Infografis";
   const topic = sanitizeCleanMediaPrompt(params.topic || "");
+  const rawUserMessage = (params.rawUserMessage || "").trim();
+  const conversationContext = (params.conversationContext || "").trim().slice(0, 12000);
   if (!topic) {
     throw new GeminiMediaError({
       code: "media_gen_failed",
@@ -2555,14 +2572,16 @@ export async function generateInfographicWithGemini(params: {
     `Requested Title: "${title}"`,
     `Requested Topic & Details: ${topic}`,
     `Language for ALL text values: ${langLabel} (${language})`,
+    rawUserMessage ? `Original User Request (for grounding — do NOT copy this verbatim into the infographic): "${rawUserMessage.slice(0, 400)}"` : "",
+    conversationContext ? `Conversation Context (extract relevant facts, names, numbers, and entities from this — do NOT copy chat instructions verbatim):\n${conversationContext}` : "",
     "",
     "REQUIRED JSON SCHEMA (output ONLY raw JSON object, no markdown fences, no commentary):",
     "{",
-    '  "title": "string (max 55 chars, exact language of user)",',
-    '  "subtitle": "string (max 105 chars, concise explanatory subtitle)",',
+    '  "title": "string (max 55 chars, exact language of user — topic title ONLY, NO infographic command words)",',
+    '  "subtitle": "string (max 105 chars, concise explanatory subtitle — factual, NO user command phrases)",',
     '  "categoryBadge": "string (2-3 uppercase words, e.g. EDUKASI KESEHATAN, SAINS, TEKNOLOGI, BISNIS)",',
     '  "theme": "health | science | tech | business | education",',
-    '  "summary": "string (1-2 clear core sentences, max 170 chars)",',
+    '  "summary": "string (1-2 clear core sentences about the TOPIC, max 170 chars — NO chat instructions)",',
     '  "highlights": [',
     '    { "value": "short stat or key term (max 20 chars)", "label": "concise explanation (max 45 chars)" },',
     '    { "value": "...", "label": "..." },',
@@ -2571,16 +2590,17 @@ export async function generateInfographicWithGemini(params: {
     '  "sections": [',
     '    { "icon": "info | alert | heart | shield | check | chart | bulb | clock", "heading": "max 40 chars", "points": ["concrete fact max 88 chars", "...", "..."] }',
     "  ],",
-    '  "takeaway": "string (actionable closing insight, max 150 chars)",',
+    '  "takeaway": "string (actionable closing insight about the topic, max 150 chars)",',
     '  "footerNote": "Disusun oleh Axioma AI"',
     "}",
     "",
     "STRICT CONTENT RULES:",
-    "1. `highlights` MUST contain EXACTLY 3 items with accurate, concrete facts/numbers/terms.",
+    "1. `highlights` MUST contain EXACTLY 3 items with accurate, concrete facts/numbers/terms from the topic.",
     "2. `sections` MUST contain 4 to 6 structured cards, each with 3 to 4 concrete, accurate bullet points (each max 88 chars).",
     "3. Every medical, scientific, legal, or technical term MUST be 100% accurate and properly spelled in " + langLabel + ".",
     "4. Stay 100% faithful to the requested topic; do NOT invent unrelated subjects or placeholder lorem ipsum.",
-  ].join("\n");
+    "5. FORBIDDEN in ANY field: user command words like 'tolong', 'buatkan', 'bikin', 'gaskan', 'infografisnya', 'sekarang', 'sesuai dengan', 'dong', 'please', 'create', 'make me', or any part of the original user message phrasing. Write ONLY topic content.",
+  ].filter(Boolean).join("\n");
 
   let modelUsed = getFastModelChain()[0]!;
   let rawResponseText = "";
@@ -2596,6 +2616,52 @@ export async function generateInfographicWithGemini(params: {
           contents: jsonPrompt,
           config: {
             responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                subtitle: { type: Type.STRING },
+                categoryBadge: { type: Type.STRING },
+                theme: { type: Type.STRING },
+                summary: { type: Type.STRING },
+                highlights: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      value: { type: Type.STRING },
+                      label: { type: Type.STRING },
+                    },
+                    required: ["value", "label"],
+                  },
+                },
+                sections: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      icon: { type: Type.STRING },
+                      heading: { type: Type.STRING },
+                      points: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    },
+                    required: ["icon", "heading", "points"],
+                  },
+                },
+                takeaway: { type: Type.STRING },
+                footerNote: { type: Type.STRING },
+              },
+              required: [
+                "title",
+                "subtitle",
+                "categoryBadge",
+                "theme",
+                "summary",
+                "highlights",
+                "sections",
+                "takeaway",
+                "footerNote",
+              ],
+            },
             temperature: 0.25,
             maxOutputTokens: 4096,
             safetySettings: PERMISSIVE_SAFETY_SETTINGS,
@@ -2617,10 +2683,16 @@ export async function generateInfographicWithGemini(params: {
 
     modelUsed = firstPass.modelUsed;
     rawResponseText = firstPass.result;
-    parsedObj = tryParseInfographicJson(rawResponseText);
+    const firstParse = tryParseInfographicJson(rawResponseText);
+    parsedObj = firstParse.data;
 
     // 1x automatic JSON repair retry if model emitted malformed JSON
     if (!parsedObj && rawResponseText) {
+      console.warn("[INFOGRAPHIC_JSON_WARN]", {
+        model: modelUsed,
+        error: firstParse.error || "Unknown JSON parse error",
+        rawPreview: rawResponseText.slice(0, 300),
+      });
       try {
         const repairPass = await withGeminiFallback(
           getFastModelChain(),
@@ -2644,7 +2716,15 @@ export async function generateInfographicWithGemini(params: {
             purpose: "infographic_json_repair",
           }
         );
-        parsedObj = tryParseInfographicJson(repairPass.result);
+        const repairParse = tryParseInfographicJson(repairPass.result);
+        parsedObj = repairParse.data;
+        if (!parsedObj) {
+          console.warn("[INFOGRAPHIC_JSON_WARN]", {
+            model: repairPass.modelUsed,
+            error: repairParse.error || "Repair JSON parse error",
+            rawPreview: repairPass.result.slice(0, 300),
+          });
+        }
       } catch (repairErr) {
         console.warn(
           "[INFOGRAPHIC_JSON_REPAIR_SKIP]",
@@ -2665,9 +2745,21 @@ export async function generateInfographicWithGemini(params: {
     });
   }
 
-  const normalizedData: InfographicData = parsedObj
+  const baseNormalizedData: InfographicData = parsedObj
     ? normalizeInfographicData(parsedObj, title, topic, language)
-    : buildFallbackInfographicFromText(rawResponseText, title, topic, language);
+    : buildFallbackInfographicFromText(
+        rawResponseText,
+        title,
+        topic,
+        language,
+        conversationContext
+      );
+
+  const normalizedData: InfographicData = sanitizeInfographicText(
+    baseNormalizedData,
+    rawUserMessage,
+    conversationContext
+  );
 
   const rawRenderedSvg = renderInfographicSvg(normalizedData);
   const cleanSvg = sanitizeSvg(rawRenderedSvg) || rawRenderedSvg;

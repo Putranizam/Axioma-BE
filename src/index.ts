@@ -633,13 +633,23 @@ function buildModelGenerationConfig(
     ? `${options.extraInstruction}\n\n${profile.systemInstruction}`
     : `${buildSystemInstruction("auto", "santai")}\n\n${profile.systemInstruction}`;
 
-  // Calibrate temperature strictly: 0.3 for pro/architect/critical/deep, 0.55 for general/creative omni chat
+  // Calibrate temperature strictly:
+  // 0.25 for critical/deep/architect/pro/coding/analysis, 0.65 for creative writing, 0.45 for general chat
+  const extraUpper = (options?.extraInstruction || "").toUpperCase();
   const isPrecisionProfile =
     thinkingMode === "critical" ||
     thinkingMode === "deep" ||
     profile.id === "axioma-architect" ||
-    profile.id === "axioma-pro";
-  const effectiveTemperature = isPrecisionProfile ? 0.3 : 0.55;
+    profile.id === "axioma-pro" ||
+    extraUpper.includes("STRATEGI RESPONS (CODING)") ||
+    extraUpper.includes("STRATEGI RESPONS (ANALYSIS)");
+  const isCreativeWriting =
+    !isPrecisionProfile && extraUpper.includes("STRATEGI RESPONS (WRITING)");
+  const effectiveTemperature = isPrecisionProfile
+    ? 0.25
+    : isCreativeWriting
+      ? 0.65
+      : 0.45;
 
   return {
     systemInstruction: basePrompt,
@@ -7131,6 +7141,19 @@ app.post(
         const infLang = routedMediaDecision.detectedLanguage || "id";
         const infTitle = routedMediaDecision.mediaTitle || "Infografis";
         const infTopic = routedMediaDecision.mediaPrompt || userContent;
+        // Build conversation context for grounding (last 12k chars of text-only history)
+        const infConvContext = historyRows
+          .slice(-16)
+          .map((r) =>
+            (r.content || "")
+              .replace(/data:image\/[^;]+;base64,[^\s"']+/g, "[media]")
+              .replace(/<svg[\s\S]*?<\/svg>/gi, "[infografis]")
+              .replace(/!\[.*?\]\(.*?\)/g, "[media]")
+              .trim()
+          )
+          .filter((t) => t.length > 5)
+          .join("\n")
+          .slice(-12000);
         const infQuotaCheck = checkDailyMediaCountQuota({
           tier: userTier,
           userId: user.id,
@@ -7164,6 +7187,8 @@ app.post(
             language: infLang,
             layout: routedMediaDecision.infographicLayout,
             signal,
+            rawUserMessage: userContent,
+            conversationContext: infConvContext,
           });
           recordDailyMediaCountUsage({
             tier: userTier,
@@ -7377,6 +7402,19 @@ app.post(
                 (language === "auto" ? "id" : language);
               const infLayout =
                 typeof toolArgs.layout === "string" ? toolArgs.layout.trim() : undefined;
+              // Build conversation context for grounding (last 12k chars of text-only history)
+              const infConvContextFn = historyRows
+                .slice(-16)
+                .map((r) =>
+                  (r.content || "")
+                    .replace(/data:image\/[^;]+;base64,[^\s"']+/g, "[media]")
+                    .replace(/<svg[\s\S]*?<\/svg>/gi, "[infografis]")
+                    .replace(/!\[.*?\]\(.*?\)/g, "[media]")
+                    .trim()
+                )
+                .filter((t) => t.length > 5)
+                .join("\n")
+                .slice(-12000);
 
               const infQuotaCheck = checkDailyMediaCountQuota({
                 tier: userTier,
@@ -7411,6 +7449,8 @@ app.post(
                   language: infLang,
                   layout: infLayout,
                   signal,
+                  rawUserMessage: userContent,
+                  conversationContext: infConvContextFn,
                 });
                 recordDailyMediaCountUsage({
                   tier: userTier,
