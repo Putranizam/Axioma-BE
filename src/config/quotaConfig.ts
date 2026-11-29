@@ -66,7 +66,7 @@ export function getGuestImageDailyLimitConfig(): number {
 }
 
 export function getGuestVideoDailyLimit(): number {
-  return parseNonNegativeEnvInt("GUEST_VIDEO_DAILY_LIMIT", 0);
+  return parseNonNegativeEnvInt("GUEST_VIDEO_DAILY_LIMIT", 2);
 }
 
 /**

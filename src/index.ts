@@ -54,6 +54,7 @@ import {
   generateImageWithCloudflare,
   generateImageWithGemini,
   generateVideoWithGemini,
+  generateActiveVideo,
   generateMediaImage,
   generateMediaVideo,
   fetchServerSideGeneratedImageBuffer,
@@ -64,6 +65,8 @@ import {
   getActiveImageModelName,
   getActiveGeminiImageModel,
   getActiveGeminiVideoModel,
+  getActiveVideoModelName,
+  resolveActiveVideoProvider,
   isVideoGenerationEnabled,
   canExecuteVideoGeneration,
   normalizeImageAspectRatio,
@@ -3668,6 +3671,29 @@ app.post(
   }
 );
 
+function resolvePublicBackendMediaUrl(req: Request, rawUrl: string): string {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed || !trimmed.startsWith("/")) {
+    return trimmed;
+  }
+  const envBase = (process.env.BACKEND_PUBLIC_URL || "").trim().replace(/\/+$/, "");
+  if (envBase) {
+    return `${envBase}${trimmed}`;
+  }
+  const forwardedProto = String(req.headers["x-forwarded-proto"] || "")
+    .split(",")[0]
+    ?.trim();
+  const proto =
+    forwardedProto === "https" || forwardedProto === "http"
+      ? forwardedProto
+      : req.protocol || "http";
+  const host = (req.get("host") || "").trim();
+  if (host) {
+    return `${proto}://${host}${trimmed}`;
+  }
+  return trimmed;
+}
+
 // Safe Server-Side Video Proxy Endpoint: GET /api/media/video/:id (Range-capable, zero API key exposure)
 app.get("/api/media/video/:id", (req: Request, res: Response) => {
   const videoId = String(req.params.id || "").trim();
@@ -3682,6 +3708,7 @@ app.get("/api/media/video/:id", (req: Request, res: Response) => {
 
   const totalSize = entry.sizeBytes;
   const rangeHeader = req.headers.range;
+  res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
   res.setHeader("Accept-Ranges", "bytes");
   res.setHeader("Content-Type", entry.mimeType || "video/mp4");
   res.setHeader("Cache-Control", "private, max-age=1800");
@@ -4080,7 +4107,12 @@ app.post(
         }
       }
 
-      log.info(`Generating native Veo video for prompt: "${prompt.slice(0, 50)}..." from ip=${clientIp}`);
+      log.info(
+        `Generating video (provider=${resolveActiveVideoProvider()}, model=${getActiveVideoModelName()}) for prompt: "${prompt.slice(
+          0,
+          50
+        )}..." from ip=${clientIp}`
+      );
       const routerOut = await runUnifiedMultilingualMediaRouter({
         userMessage: prompt,
         recentMessages: Array.isArray(req.body?.recentMessages) ? req.body.recentMessages : undefined,
@@ -4146,14 +4178,15 @@ app.post(
         });
         res.setHeader("X-Axioma-Remaining-Tokens", String(tokenSummary.remainingTokens));
       }
+      const publicVideoUrl = resolvePublicBackendMediaUrl(req, result.videoUrl);
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       return res.status(200).json({
         success: true,
         status: result.status,
         jobId: result.jobId,
         message_id: result.messageId,
-        video_url: result.videoUrl,
-        videoUrl: result.videoUrl,
+        video_url: publicVideoUrl,
+        videoUrl: publicVideoUrl,
         aspectRatio: result.aspectRatio,
         mediaType: "video",
         mediaTitle: routerOut.mediaTitle,
@@ -6805,13 +6838,15 @@ app.post(
           }
 
           const resolvedRatio = normalizeVideoAspectRatio(params.aspectRatio, params.cleanPrompt);
+          const activeVideoProvider = resolveActiveVideoProvider();
+          const activeVideoModel = getActiveVideoModelName();
           log.info(
-            `STEP3 Native Gemini Veo VIDEO generation (tier=${userTier}, lang=${lang}, model=${getActiveGeminiVideoModel()}, ratio=${resolvedRatio}) prompt="${params.cleanPrompt.slice(
+            `STEP3 VIDEO generation (provider=${activeVideoProvider}, tier=${userTier}, lang=${lang}, model=${activeVideoModel}, ratio=${resolvedRatio}) prompt="${params.cleanPrompt.slice(
               0,
               70
             )}..."`
           );
-          modelUsed = getActiveGeminiVideoModel();
+          modelUsed = activeVideoModel;
           mediaVideoJobId = preGeneratedAiMsgId;
 
           if (wantsStream) {
@@ -6828,17 +6863,40 @@ app.post(
             });
           }
 
-          // Allow up to 3.5 minutes watchdog headroom for Veo polling, extended on each poll tick
+          // Allow up to 3.5 minutes watchdog headroom for video rendering, with SSE keep-alive heartbeat
           resetWatchdog(210_000);
+          let videoHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+          const clearVideoHeartbeat = () => {
+            if (videoHeartbeatTimer !== null) {
+              clearInterval(videoHeartbeatTimer);
+              videoHeartbeatTimer = null;
+            }
+          };
+          if (wantsStream) {
+            videoHeartbeatTimer = setInterval(() => {
+              if (res.writableEnded || clientDisconnected || signal.aborted) {
+                clearVideoHeartbeat();
+                return;
+              }
+              try {
+                res.write(": video-render-heartbeat\n\n");
+                flushSseSocket();
+              } catch {
+                clearVideoHeartbeat();
+              }
+            }, 5_000);
+          }
+          req.once("close", clearVideoHeartbeat);
+
           try {
-            const videoOut = await generateVideoWithGemini(
+            const videoOut = await generateActiveVideo(
               params.cleanPrompt,
               resolvedRatio,
               (progressInfo) => {
                 resetWatchdog(STREAM_WATCHDOG_EXTENSION_MS);
                 if (wantsStream && sseStarted && !res.writableEnded && !clientDisconnected) {
                   try {
-                    res.write(": veo-poll-heartbeat\n\n");
+                    res.write(": video-progress-heartbeat\n\n");
                     flushSseSocket();
                   } catch {}
                   writeSseEvent({
@@ -6856,6 +6914,8 @@ app.post(
               { signal, durationSeconds: params.durationSeconds }
             );
 
+            clearVideoHeartbeat();
+
             recordDailyMediaCountUsage({
               tier: userTier,
               userId: user.id,
@@ -6864,7 +6924,7 @@ app.post(
               mediaType: "video",
             });
 
-            const videoUrl = videoOut.url.trim();
+            const videoUrl = resolvePublicBackendMediaUrl(req, videoOut.url.trim());
             mediaPromptClean = params.cleanPrompt;
             mediaRevisedPrompt = params.cleanPrompt;
             mediaDetectedLanguage = lang;
@@ -6931,7 +6991,7 @@ app.post(
             const classified = classifyAndLogGeminiMediaError(
               mediaErr,
               "video",
-              getActiveGeminiVideoModel()
+              activeVideoModel
             );
             log.error("STEP3 VIDEO generation failed", classified.debugReason);
             sendJson(classified.httpStatus, {
@@ -6941,6 +7001,9 @@ app.post(
               ...(!IS_PRODUCTION ? { debugReason: classified.debugReason } : {}),
             });
             return false;
+          } finally {
+            clearVideoHeartbeat();
+            req.off("close", clearVideoHeartbeat);
           }
         };
 

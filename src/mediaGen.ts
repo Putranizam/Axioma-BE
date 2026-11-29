@@ -1,7 +1,9 @@
+import { spawn } from "child_process";
 import { randomInt, randomUUID } from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import ffmpegStaticPath from "ffmpeg-static";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { Type, type FunctionDeclaration, type Tool } from "@google/genai";
 import {
@@ -58,8 +60,24 @@ export function getActiveImageModelName(): string {
 
 import type { AccountTier } from "./config/quotaConfig";
 
+export type VideoProviderId = "slideshow" | "gemini";
+
 export function isVideoGenerationEnabled(): boolean {
-  return (process.env.VIDEO_GENERATION_ENABLED || "").trim().toLowerCase() === "true";
+  const raw = (process.env.VIDEO_GENERATION_ENABLED ?? "").trim().toLowerCase();
+  if (!raw) return true;
+  return raw === "true" || raw === "1" || raw === "yes";
+}
+
+export function resolveActiveVideoProvider(): VideoProviderId {
+  const raw = (process.env.VIDEO_PROVIDER || "").trim().toLowerCase();
+  if (raw === "gemini" || raw === "veo") return "gemini";
+  return "slideshow";
+}
+
+export function getActiveVideoModelName(): string {
+  return resolveActiveVideoProvider() === "gemini"
+    ? getActiveGeminiVideoModel()
+    : "slideshow-flux-ffmpeg";
 }
 
 export function isAdminVideoTestingAllowed(): boolean {
@@ -67,10 +85,10 @@ export function isAdminVideoTestingAllowed(): boolean {
 }
 
 /**
- * Determines whether Veo video generation is permitted for `tier`:
- * - `true` when `VIDEO_GENERATION_ENABLED === "true"`
+ * Determines whether video generation is permitted for `tier`:
+ * - `true` when `VIDEO_GENERATION_ENABLED` is `"true"` (or unset, since `"true"` is the default)
  * - `true` when `tier === "super_admin"` AND `ADMIN_ALLOW_VIDEO_TESTING === "true"`
- * - `false` otherwise (safe testing mode without calling Veo or triggering billing errors).
+ * - `false` only when `VIDEO_GENERATION_ENABLED` is explicitly set to `"false"`.
  */
 export function canExecuteVideoGeneration(tier: AccountTier = "guest"): boolean {
   if (isVideoGenerationEnabled()) {
@@ -1189,7 +1207,7 @@ export async function generateVideoWithGemini(
 export async function generateImageWithCloudflare(
   prompt: string,
   aspectRatio?: string,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; skipStorageUpload?: boolean }
 ): Promise<NativeGeminiImageOutput> {
   const cleanPrompt = sanitizeCleanMediaPrompt(prompt);
   if (!cleanPrompt) {
@@ -1357,28 +1375,31 @@ export async function generateImageWithCloudflare(
     }
 
     const base64 = imageBuffer.toString("base64");
-    const storagePath = `images/${Date.now()}-${randomUUID()}.jpg`;
-    const uploadedUrl = await uploadBufferToSupabaseMedia({
-      buffer: imageBuffer,
-      storagePath,
-      contentType: mimeType,
-    });
-
-    if (uploadedUrl) {
-      return {
-        url: uploadedUrl,
-        mimeType,
-        base64,
+    if (!options?.skipStorageUpload) {
+      const storagePath = `images/${Date.now()}-${randomUUID()}.jpg`;
+      const uploadedUrl = await uploadBufferToSupabaseMedia({
         buffer: imageBuffer,
-        modelUsed: model,
-        aspectRatio: resolvedRatio,
-        storage: "supabase",
-      };
+        storagePath,
+        contentType: mimeType,
+      });
+
+      if (uploadedUrl) {
+        return {
+          url: uploadedUrl,
+          mimeType,
+          base64,
+          buffer: imageBuffer,
+          modelUsed: model,
+          aspectRatio: resolvedRatio,
+          storage: "supabase",
+        };
+      }
+
+      console.warn(
+        `[GeminiMediaStorage] Supabase upload unavailable; using inline base64 fallback for Cloudflare image (${imageBuffer.byteLength} bytes).`
+      );
     }
 
-    console.warn(
-      `[GeminiMediaStorage] Supabase upload unavailable; using inline base64 fallback for Cloudflare image (${imageBuffer.byteLength} bytes).`
-    );
     return {
       url: `data:${mimeType};base64,${base64}`,
       mimeType,
@@ -1427,13 +1448,407 @@ export async function generateImageWithCloudflare(
 export async function generateActiveImage(
   prompt: string,
   aspectRatio?: string,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; skipStorageUpload?: boolean }
 ): Promise<NativeGeminiImageOutput> {
   const provider = resolveActiveImageProvider();
   if (provider === "cloudflare") {
     return generateImageWithCloudflare(prompt, aspectRatio, options);
   }
   return generateImageWithGemini(prompt, aspectRatio, options);
+}
+
+// ============================================================================
+// 2b. Free Cinematic Slideshow Video Engine (`generateVideoWithSlideshow`)
+// ============================================================================
+
+function buildFallbackSlideshowScenes(cleanPrompt: string): [string, string, string] {
+  return [
+    `Wide cinematic establishing shot of ${cleanPrompt}, rich atmospheric lighting, ultra-detailed film photography, no text, no watermark`,
+    `Dynamic medium tracking shot of ${cleanPrompt}, natural motion and depth of field, cohesive colors and subject, cinematic color grading, no text, no watermark`,
+    `Dramatic close-up finale shot of ${cleanPrompt}, warm rim lighting, sharp focus, photorealistic cinematic finish, no text, no watermark`,
+  ];
+}
+
+async function planSlideshowStoryboard(
+  cleanPrompt: string,
+  signal?: AbortSignal
+): Promise<[string, string, string]> {
+  const fallbackScenes = buildFallbackSlideshowScenes(cleanPrompt);
+  if (!getGeminiApiKey()) {
+    return fallbackScenes;
+  }
+
+  const flashModel = (process.env.GEMINI_FLASH_MODEL || "gemini-2.5-flash").trim();
+  const storyboardInstruction = [
+    "Break the following video concept into a JSON array of EXACTLY 3 sequential, visually coherent English cinematic scene descriptions for an AI image generator.",
+    "Rules:",
+    "1. Output ONLY a raw JSON array of 3 strings: [\"scene 1\", \"scene 2\", \"scene 3\"].",
+    "2. Keep the exact same main subject, environment, time of day, and visual style across all 3 scenes so they flow as one continuous 9-second video:",
+    "   - Scene 1: Wide establishing shot introducing the setting and subject.",
+    "   - Scene 2: Medium dynamic action/camera movement shot progressing the moment.",
+    "   - Scene 3: Dramatic close-up or atmospheric closing shot.",
+    "3. Each scene string must be 18–45 words, purely visual English, with NO watermarks or random text.",
+    "",
+    `Video concept: ${cleanPrompt}`,
+  ].join("\n");
+
+  try {
+    const ai = getGoogleGenAIClient();
+    const response = await ai.models.generateContent({
+      model: flashModel,
+      contents: storyboardInstruction,
+      config: {
+        responseMimeType: "application/json",
+        temperature: 0.5,
+        ...(signal ? { abortSignal: signal } : {}),
+      },
+    });
+
+    const rawText = String(response?.text || "")
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+
+    if (!rawText) {
+      return fallbackScenes;
+    }
+
+    const parsed = JSON.parse(rawText);
+    const candidateArray = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.scenes)
+        ? parsed.scenes
+        : null;
+
+    if (!candidateArray || candidateArray.length < 3) {
+      return fallbackScenes;
+    }
+
+    const cleaned = candidateArray
+      .slice(0, 3)
+      .map((item: unknown) =>
+        typeof item === "string" ? sanitizeCleanMediaPrompt(item) : ""
+      )
+      .filter((s: string) => s.length >= 10);
+
+    if (cleaned.length === 3) {
+      return [cleaned[0]!, cleaned[1]!, cleaned[2]!];
+    }
+    return fallbackScenes;
+  } catch (err: any) {
+    if (signal?.aborted) {
+      throw err;
+    }
+    console.warn(
+      `[SlideshowStoryboard] Falling back to 3 deterministic shot variations: ${sanitizeMediaSecretString(
+        err?.message || err
+      )}`
+    );
+    return fallbackScenes;
+  }
+}
+
+function getSlideshowVideoGeometry(aspectRatio: VideoAspectRatio): {
+  outW: number;
+  outH: number;
+  overscanW: number;
+  overscanH: number;
+} {
+  if (aspectRatio === "9:16") {
+    return { outW: 406, outH: 720, overscanW: 488, overscanH: 864 };
+  }
+  if (aspectRatio === "1:1") {
+    return { outW: 576, outH: 576, overscanW: 692, overscanH: 692 };
+  }
+  return { outW: 720, outH: 406, overscanW: 864, overscanH: 488 };
+}
+
+function runFfmpegSlideshowRender(params: {
+  ffmpegBin: string;
+  scenePaths: [string, string, string];
+  outputPath: string;
+  aspectRatio: VideoAspectRatio;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { ffmpegBin, scenePaths, outputPath, aspectRatio, signal } = params;
+  const { outW, outH, overscanW, overscanH } = getSlideshowVideoGeometry(aspectRatio);
+
+  // 3 seconds per scene @ 24 fps = 72 frames per scene (~9.0 seconds total).
+  // Modest overscan + single-thread ultrafast H.264 keeps peak memory well within Render 512MB RAM.
+  const filterComplex = [
+    `[0:v]scale=${overscanW}:${overscanH}:force_original_aspect_ratio=increase,crop=${overscanW}:${overscanH},setsar=1,zoompan=z='min(zoom+0.0016,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=72:s=${outW}x${outH}:fps=24,fade=t=in:st=0:d=0.25,fade=t=out:st=2.75:d=0.25[v0]`,
+    `[1:v]scale=${overscanW}:${overscanH}:force_original_aspect_ratio=increase,crop=${overscanW}:${overscanH},setsar=1,zoompan=z='if(eq(on,1),1.12,max(1.0,zoom-0.0016))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=72:s=${outW}x${outH}:fps=24,fade=t=in:st=0:d=0.25,fade=t=out:st=2.75:d=0.25[v1]`,
+    `[2:v]scale=${overscanW}:${overscanH}:force_original_aspect_ratio=increase,crop=${overscanW}:${overscanH},setsar=1,zoompan=z='min(zoom+0.0015,1.11)':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=72:s=${outW}x${outH}:fps=24,fade=t=in:st=0:d=0.25,fade=t=out:st=2.75:d=0.25[v2]`,
+    `[v0][v1][v2]concat=n=3:v=1:a=0,format=yuv420p[outv]`,
+  ].join(";");
+
+  const ffmpegArgs = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-i",
+    scenePaths[0],
+    "-i",
+    scenePaths[1],
+    "-i",
+    scenePaths[2],
+    "-filter_complex",
+    filterComplex,
+    "-map",
+    "[outv]",
+    "-an",
+    "-r",
+    "24",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-crf",
+    "28",
+    "-pix_fmt",
+    "yuv420p",
+    "-movflags",
+    "+faststart",
+    "-threads",
+    "1",
+    outputPath,
+  ];
+
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      return reject(new Error("Permintaan dibatalkan sebelum perakitan video selesai."));
+    }
+
+    let settled = false;
+    let stderrTail = "";
+    const proc = spawn(ffmpegBin, ffmpegArgs, {
+      stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
+    });
+
+    const killChildSafely = () => {
+      try {
+        if (!proc.killed) {
+          proc.kill("SIGKILL");
+        }
+      } catch {}
+    };
+
+    const onAbort = () => {
+      killChildSafely();
+      if (!settled) {
+        settled = true;
+        clearTimeout(timeoutId);
+        reject(new Error("Permintaan dibatalkan saat merender video."));
+      }
+    };
+
+    const timeoutId = setTimeout(() => {
+      killChildSafely();
+      if (!settled) {
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        const timeoutErr: any = new Error("FFmpeg video rendering timed out after 90s.");
+        timeoutErr.status = 504;
+        reject(timeoutErr);
+      }
+    }, 90_000);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    proc.stderr?.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-1200);
+    });
+
+    proc.on("error", (spawnErr) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutId);
+      signal?.removeEventListener("abort", onAbort);
+      reject(spawnErr);
+    });
+
+    proc.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutId);
+      signal?.removeEventListener("abort", onAbort);
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(
+          new Error(
+            `FFmpeg exited with code ${code}${stderrTail ? `: ${stderrTail.trim()}` : ""}`
+          )
+        );
+      }
+    });
+  });
+}
+
+/**
+ * Generates a real ~9-second H.264 `.mp4` video 100% free without paid video billing:
+ * 1. Plans 3 coherent English cinematic scenes with Gemini Flash (`15%`).
+ * 2. Renders 3 scene frames via `generateImageWithCloudflare` (`35%`, `50%`, `65%`).
+ * 3. Assembles a 9s `.mp4` (3s/scene, smooth `zoompan` Ken Burns motion, `-preset ultrafast -crf 28 -pix_fmt yuv420p -movflags +faststart -threads 1`) via `ffmpeg-static`.
+ * 4. Uploads `.mp4` to Supabase Storage (`videos/<timestamp>-<uuid>.mp4`), falling back to `/api/media/video/:id` (30m TTL, Range-enabled), and cleans all temp files in `finally`.
+ */
+export async function generateVideoWithSlideshow(
+  prompt: string,
+  aspectRatio?: string,
+  onProgress?: (update: VideoProgressUpdate) => void | Promise<void>,
+  options?: { signal?: AbortSignal; durationSeconds?: number }
+): Promise<NativeGeminiVideoOutput> {
+  const cleanPrompt = sanitizeCleanMediaPrompt(prompt);
+  if (!cleanPrompt) {
+    throw new GeminiMediaError({
+      code: "media_gen_failed",
+      httpStatus: 400,
+      mediaType: "video",
+      userMessage: "Deskripsi adegan video tidak boleh kosong.",
+      debugReason: "Empty slideshow video prompt",
+    });
+  }
+
+  const ffmpegBin = typeof ffmpegStaticPath === "string" ? ffmpegStaticPath.trim() : "";
+  if (!ffmpegBin || !fs.existsSync(ffmpegBin)) {
+    throw new GeminiMediaError({
+      code: "media_gen_failed",
+      httpStatus: 503,
+      mediaType: "video",
+      userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
+      debugReason: "ffmpeg-static binary path is missing or inaccessible",
+    });
+  }
+
+  const resolvedRatio = normalizeVideoAspectRatio(aspectRatio, cleanPrompt);
+  const signal = options?.signal;
+  const startedAt = Date.now();
+  const tempJobDir = path.join(os.tmpdir(), `axioma-slideshow-${Date.now()}-${randomUUID()}`);
+  const hasCloudflareCreds = Boolean(
+    (process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() &&
+      (process.env.CLOUDFLARE_API_TOKEN || "").trim()
+  );
+
+  try {
+    await onProgress?.({
+      elapsedMs: Date.now() - startedAt,
+      pollCount: 1,
+      percent: 15,
+      message: "Menyusun storyboard adegan...",
+    });
+
+    const scenes = await planSlideshowStoryboard(cleanPrompt, signal);
+    await fs.promises.mkdir(tempJobDir, { recursive: true });
+
+    const sceneProgressSteps: Array<{ percent: number; stage: string }> = [
+      { percent: 35, stage: "Merender adegan 1/3..." },
+      { percent: 50, stage: "Merender adegan 2/3..." },
+      { percent: 65, stage: "Merender adegan 3/3..." },
+    ];
+
+    const scenePaths: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      if (signal?.aborted) {
+        throw new Error("Permintaan dibatalkan sebelum video selesai.");
+      }
+      const stepMeta = sceneProgressSteps[i]!;
+      await onProgress?.({
+        elapsedMs: Date.now() - startedAt,
+        pollCount: i + 2,
+        percent: stepMeta.percent,
+        message: stepMeta.stage,
+      });
+
+      const sceneImg = hasCloudflareCreds
+        ? await generateImageWithCloudflare(scenes[i]!, resolvedRatio, {
+            signal,
+            skipStorageUpload: true,
+          })
+        : await generateActiveImage(scenes[i]!, resolvedRatio, {
+            signal,
+            skipStorageUpload: true,
+          });
+
+      const sceneFile = path.join(tempJobDir, `scene-${i}.jpg`);
+      await fs.promises.writeFile(sceneFile, sceneImg.buffer);
+      scenePaths.push(sceneFile);
+    }
+
+    const outputMp4Path = path.join(tempJobDir, "rendered.mp4");
+    await runFfmpegSlideshowRender({
+      ffmpegBin,
+      scenePaths: [scenePaths[0]!, scenePaths[1]!, scenePaths[2]!],
+      outputPath: outputMp4Path,
+      aspectRatio: resolvedRatio,
+      signal,
+    });
+
+    await onProgress?.({
+      elapsedMs: Date.now() - startedAt,
+      pollCount: 5,
+      percent: 85,
+      message: "Menyelesaikan file video...",
+    });
+
+    const mp4Buffer = await fs.promises.readFile(outputMp4Path);
+    if (!mp4Buffer || mp4Buffer.byteLength < 512) {
+      throw new Error("Rendered slideshow MP4 buffer is empty or corrupted.");
+    }
+
+    const storagePath = `videos/${Date.now()}-${randomUUID()}.mp4`;
+    const uploadedVideoUrl = await uploadBufferToSupabaseMedia({
+      buffer: mp4Buffer,
+      storagePath,
+      contentType: "video/mp4",
+    });
+
+    if (uploadedVideoUrl) {
+      return {
+        url: uploadedVideoUrl,
+        mimeType: "video/mp4",
+        modelUsed: "slideshow-flux-ffmpeg",
+        aspectRatio: resolvedRatio,
+        storage: "supabase",
+      };
+    }
+
+    const proxyUrl = await storeTempVideoForProxy(mp4Buffer, "video/mp4");
+    console.warn(
+      `[GeminiMediaStorage] Supabase video upload unavailable; serving clean proxy URL ${proxyUrl}`
+    );
+
+    return {
+      url: proxyUrl,
+      mimeType: "video/mp4",
+      modelUsed: "slideshow-flux-ffmpeg",
+      aspectRatio: resolvedRatio,
+      storage: "backend-proxy",
+    };
+  } catch (err: any) {
+    throw classifyAndLogGeminiMediaError(err, "video", "slideshow-flux-ffmpeg");
+  } finally {
+    await fs.promises.rm(tempJobDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Dispatches video generation according to `VIDEO_PROVIDER`:
+ * - `"slideshow"` (default): 100% free Storyboard + Cloudflare Flux + `ffmpeg-static` MP4 synthesis
+ * - `"gemini"`: Native Google Veo (`ai.models.generateVideos` + operation polling)
+ */
+export async function generateActiveVideo(
+  prompt: string,
+  aspectRatio?: string,
+  onProgress?: (update: VideoProgressUpdate) => void | Promise<void>,
+  options?: { signal?: AbortSignal; durationSeconds?: number }
+): Promise<NativeGeminiVideoOutput> {
+  if (resolveActiveVideoProvider() === "gemini") {
+    return generateVideoWithGemini(prompt, aspectRatio, onProgress, options);
+  }
+  return generateVideoWithSlideshow(prompt, aspectRatio, onProgress, options);
 }
 
 // ============================================================================
@@ -1528,7 +1943,7 @@ export interface GeneratedVideoResult {
   enhancedPrompt: string;
   revisedPrompt: string;
   originalPrompt: string;
-  provider: "gemini-veo";
+  provider: "slideshow" | "gemini-veo";
   message: string;
 }
 
@@ -1564,8 +1979,9 @@ export async function generateMediaVideo(
   const originalPrompt = opts.originalPrompt || mediaPromptInput;
   const jobId = (opts.jobId || opts.messageId || randomUUID()).trim();
   const messageId = (opts.messageId || jobId).trim();
+  const activeVideoProvider = resolveActiveVideoProvider();
 
-  const generated = await generateVideoWithGemini(
+  const generated = await generateActiveVideo(
     cleanMediaPrompt,
     opts.aspectRatio || normalizeVideoAspectRatio(undefined, `${originalPrompt} ${cleanMediaPrompt}`),
     opts.onProgress,
@@ -1583,7 +1999,7 @@ export async function generateMediaVideo(
     enhancedPrompt: cleanMediaPrompt,
     revisedPrompt: cleanMediaPrompt,
     originalPrompt,
-    provider: "gemini-veo",
+    provider: activeVideoProvider === "gemini" ? "gemini-veo" : "slideshow",
     message: "Video berhasil dirender.",
   };
 }
