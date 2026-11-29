@@ -14,7 +14,8 @@
     "test:attachments:full": "tsx scripts/test-attachments-full.ts",
     "test:undo": "tsx scripts/test-undo-delete.ts",
     "test:cloudflare": "tsx scripts/test-cloudflare-features.ts",
-    "verify:rls": "tsx scripts/verify-rls.ts"
+    "verify:rls": "tsx scripts/verify-rls.ts",
+    "seed:admin": "tsx scripts/seed-super-admin.ts"
   },
   "keywords": [],
   "author": "",

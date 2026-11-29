@@ -73,7 +73,7 @@ export function getGuestVideoDailyLimit(): number {
  * Parses `SUPER_ADMIN_EMAILS` and `ADMIN_EMAILS` from `process.env` (comma-separated, lowercase).
  */
 export function getSuperAdminEmailSet(): Set<string> {
-  const combined = `${process.env.SUPER_ADMIN_EMAILS || ""},${process.env.ADMIN_EMAILS || ""}`;
+  const combined = `${process.env.SUPER_ADMIN_EMAIL || ""},${process.env.SUPER_ADMIN_EMAILS || ""},${process.env.ADMIN_EMAILS || ""}`;
   const set = new Set<string>();
   for (const part of combined.split(",")) {
     const clean = part.trim().toLowerCase();
