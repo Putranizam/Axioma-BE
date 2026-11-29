@@ -9,12 +9,15 @@
 
 import {
   GoogleGenAI,
+  HarmBlockThreshold,
+  HarmCategory,
   type Content,
   type ContentListUnion,
   type FunctionCall,
   type GenerateContentConfig,
   type GenerateContentResponse,
   type Part,
+  type SafetySetting,
   type ThinkingConfig,
   type Tool,
 } from "@google/genai";
@@ -26,9 +29,57 @@ export type {
   GenerateContentConfig,
   GenerateContentResponse,
   Part,
+  SafetySetting,
   ThinkingConfig,
   Tool,
 };
+
+/**
+ * Permissive safety configuration (`BLOCK_NONE` across all supported categories)
+ * to eliminate false-positive blocks on medical, educational, legal, historical,
+ * and creative user prompts.
+ */
+export const PERMISSIVE_SAFETY_SETTINGS: SafetySetting[] = [
+  {
+    category: HarmCategory.HARM_CATEGORY_HARASSMENT,
+    threshold: HarmBlockThreshold.BLOCK_NONE,
+  },
+  {
+    category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+    threshold: HarmBlockThreshold.BLOCK_NONE,
+  },
+  {
+    category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+    threshold: HarmBlockThreshold.BLOCK_NONE,
+  },
+  {
+    category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+    threshold: HarmBlockThreshold.BLOCK_NONE,
+  },
+  {
+    category: HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY,
+    threshold: HarmBlockThreshold.BLOCK_NONE,
+  },
+];
+
+/**
+ * Structured fatal error logger so Render/server logs always surface root causes clearly.
+ */
+export function logAxiomaFatal(params: {
+  feature: string;
+  provider: string;
+  model?: string;
+  status?: number | string;
+  message: unknown;
+}): void {
+  console.error("[AXIOMA_FATAL]", {
+    feature: params.feature,
+    provider: params.provider,
+    model: params.model || "unknown",
+    status: params.status ?? "n/a",
+    message: sanitizeGeminiErrorMessage(params.message),
+  });
+}
 
 /**
  * Safely reads and trims `process.env.GEMINI_API_KEY` (stripping accidental whitespace/newlines/wrapping quotes).
@@ -74,24 +125,44 @@ export function sanitizeGeminiErrorMessage(rawMessage: unknown): string {
     .replace(/(Bearer\s+)[A-Za-z0-9_.-]{12,}/gi, "$1[REDACTED]");
 }
 
-export function getGeminiProModel(): string {
-  return (
-    process.env.GEMINI_PRO_MODEL ||
-    process.env.GEMINI_PRIMARY_MODEL ||
-    "gemini-2.5-pro"
-  ).trim();
+/**
+ * Single source of truth for the default Gemini text model.
+ * Change models via Render `.env` (`GEMINI_FLASH_MODEL`, `GEMINI_PRO_MODEL`, etc.) — no code edits required.
+ */
+export const DEFAULT_GEMINI_TEXT_MODEL = "gemini-3.8-flash";
+
+function readEnvModel(...keys: string[]): string {
+  for (const key of keys) {
+    const val = (process.env[key] || "").trim().replace(/^['"]+|['"]+$/g, "").trim();
+    if (val) return val;
+  }
+  return "";
 }
 
+/** Flash / JSON / Infographic / Storyboard model: `GEMINI_FLASH_MODEL || "gemini-3.8-flash"`. */
 export function getGeminiFlashModel(): string {
-  return (process.env.GEMINI_FLASH_MODEL || "gemini-2.5-flash").trim();
+  return readEnvModel("GEMINI_FLASH_MODEL") || DEFAULT_GEMINI_TEXT_MODEL;
 }
 
+/**
+ * Pro / Critical / Deep model: `GEMINI_PRO_MODEL || GEMINI_PRIMARY_MODEL || GEMINI_FLASH_MODEL || "gemini-3.8-flash"`.
+ * If the Pro model returns 404, the fallback chain automatically continues to `GEMINI_FLASH_MODEL`.
+ */
+export function getGeminiProModel(): string {
+  return readEnvModel("GEMINI_PRO_MODEL", "GEMINI_PRIMARY_MODEL") || getGeminiFlashModel();
+}
+
+/** Optional lightweight model (`GEMINI_FLASH_LITE_MODEL` / `GEMINI_FAST_MODEL`). Empty when not configured. */
 export function getGeminiFlashLiteModel(): string {
-  return (
-    process.env.GEMINI_FLASH_LITE_MODEL ||
-    process.env.GEMINI_FAST_MODEL ||
-    "gemini-2.5-flash-lite"
-  ).trim();
+  return readEnvModel("GEMINI_FLASH_LITE_MODEL", "GEMINI_FAST_MODEL");
+}
+
+/** Optional extra fallbacks from `GEMINI_FALLBACK_MODELS` (comma-separated), e.g. `gemini-3.6-flash,gemini-3.5-flash`. */
+export function getEnvFallbackModels(): string[] {
+  return readEnvModel("GEMINI_FALLBACK_MODELS")
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
 }
 
 function dedupeModels(models: string[]): string[] {
@@ -108,36 +179,36 @@ function dedupeModels(models: string[]): string[] {
 }
 
 /**
- * Official Pro / Architect / `deep` & `critical` model fallback chain:
- * Starts with configured Pro & Flash (`gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite`),
- * plus active Gemini 3 fallback models (`gemini-3-flash-preview`, `gemini-3.5-flash-lite`, `gemini-flash-lite-latest`)
- * for newer Google AI Studio `AQ.` accounts where 2.5 models return 404.
+ * Pro / Architect / `deep` & `critical` fallback chain (100% env-driven, zero legacy 2.x IDs):
+ * `[GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL, GEMINI_FLASH_LITE_MODEL?, ...GEMINI_FALLBACK_MODELS]`
+ * — defaults to `["gemini-3.8-flash"]` when nothing is configured.
  */
 export function getProModelChain(): string[] {
   return dedupeModels([
     getGeminiProModel(),
     getGeminiFlashModel(),
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash-lite",
-    "gemini-flash-lite-latest",
+    getGeminiFlashLiteModel(),
+    ...getEnvFallbackModels(),
+    DEFAULT_GEMINI_TEXT_MODEL,
   ]);
 }
 
 /**
- * Official Omni / `quick` model fallback chain:
- * Always includes `"gemini-2.5-flash"` and `"gemini-2.5-flash-lite"`, followed by active Gemini 3 Flash fallbacks.
+ * Omni / `quick` / JSON / Media fallback chain (100% env-driven, zero legacy 2.x IDs):
+ * `[GEMINI_FLASH_MODEL, GEMINI_FLASH_LITE_MODEL?, ...GEMINI_FALLBACK_MODELS]`.
  */
 export function getOmniModelChain(): string[] {
   return dedupeModels([
     getGeminiFlashModel(),
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash-lite",
-    "gemini-flash-lite-latest",
+    getGeminiFlashLiteModel(),
+    ...getEnvFallbackModels(),
+    DEFAULT_GEMINI_TEXT_MODEL,
   ]);
+}
+
+/** Fast chain for JSON / infographic / storyboard calls (resolved lazily so `.env` is always respected). */
+export function getFastModelChain(): string[] {
+  return getOmniModelChain();
 }
 
 export const DEFAULT_MODEL_CHAIN: readonly string[] = getOmniModelChain();
@@ -219,11 +290,12 @@ export function getModelChain(customChain?: readonly string[]): string[] {
 export const MODEL_CHAIN: string[] = getModelChain();
 
 /**
- * Computes the dynamic `thinkingConfig` for a given official Gemini 2.5 model:
- * - `0` ONLY for Flash / Flash-Lite models in `quick` (or utility) mode.
+ * Computes the dynamic `thinkingConfig` for the active Gemini model:
+ * - `0` ONLY for Flash models in `quick` (or utility) mode.
  * - `4096` for `deep` mode.
  * - `8192` for `critical` mode or `axioma-architect`.
- * - NEVER sends `thinkingBudget: 0` to `gemini-2.5-pro` (which strictly requires thinking mode; uses `-1` automatic when in `quick` mode).
+ * - NEVER sends `thinkingBudget: 0` to Pro models (uses `-1` automatic when in `quick` mode).
+ * - Any model that rejects `thinkingConfig` with HTTP 400 is auto-retried without it (`isThinkingConfig400Error`).
  */
 export function resolveThinkingConfig(
   modelName: string,
@@ -233,14 +305,13 @@ export function resolveThinkingConfig(
   }
 ): ThinkingConfig | undefined {
   const lowerModel = (modelName || "").trim().toLowerCase();
-  // Flash-Lite variants (e.g. `gemini-3.5-flash-lite`) may reject `thinkingConfig` with HTTP 400;
-  // omit `thinkingConfig` in quick mode on `-lite` models, and only attach on full Pro/Flash/Thinking models.
+  // Flash-Lite variants may reject `thinkingConfig` with HTTP 400;
+  // omit `thinkingConfig` on `-lite` models, and only attach on full Pro/Flash/Thinking models.
   const isLiteModel = lowerModel.includes("lite");
   const isProModel = lowerModel.includes("pro");
   const supportsThinking =
     isProModel ||
-    lowerModel.includes("2.5-flash") ||
-    lowerModel === "gemini-3-flash-preview" ||
+    (lowerModel.includes("flash") && !lowerModel.includes("image")) ||
     lowerModel.includes("thinking");
 
   if (!supportsThinking) {
@@ -259,7 +330,7 @@ export function resolveThinkingConfig(
   }
 
   // `quick` or background utility mode:
-  // NEVER pass `thinkingBudget: 0` to `gemini-2.5-pro` (Google API rejects 0 on 2.5-pro with 400).
+  // NEVER pass `thinkingBudget: 0` to Pro models (Google API rejects 0 on Pro with 400).
   if (isProModel) {
     return { thinkingBudget: -1 };
   }
@@ -412,17 +483,21 @@ export async function generateGeminiContent(params: {
 }): Promise<GenerateContentResponse> {
   const modelName = params.model.trim();
   console.log("[GeminiConfig] Active model:", modelName);
+  const effectiveConfig: GenerateContentConfig = {
+    ...params.config,
+    safetySettings: params.config?.safetySettings ?? PERMISSIVE_SAFETY_SETTINGS,
+  };
 
   try {
     const client = getGoogleGenAIClient();
     return await client.models.generateContent({
       model: modelName,
       contents: params.contents,
-      config: params.config,
+      config: effectiveConfig,
     });
   } catch (err: any) {
     // If model failed with 400 due to `thinkingConfig` / `thinkingBudget`, retry the SAME model without `thinkingConfig`
-    if (isThinkingConfig400Error(err, params.config)) {
+    if (isThinkingConfig400Error(err, effectiveConfig)) {
       console.warn(
         `[GeminiConfig] Model "${modelName}" rejected thinkingConfig with 400; retrying without thinkingConfig...`
       );
@@ -430,7 +505,7 @@ export async function generateGeminiContent(params: {
       return await client.models.generateContent({
         model: modelName,
         contents: params.contents,
-        config: stripThinkingConfig(params.config),
+        config: stripThinkingConfig(effectiveConfig),
       });
     }
     if (isAqAuthEndpointMismatch(err)) {
@@ -438,7 +513,7 @@ export async function generateGeminiContent(params: {
       const res = await enterpriseClient.models.generateContent({
         model: modelName,
         contents: params.contents,
-        config: params.config,
+        config: effectiveConfig,
       });
       autoDetectedEnterpriseMode = true;
       return res;
@@ -458,16 +533,20 @@ export async function generateGeminiContentStream(params: {
 }): Promise<AsyncGenerator<GenerateContentResponse>> {
   const modelName = params.model.trim();
   console.log("[GeminiConfig] Active model:", modelName);
+  const effectiveConfig: GenerateContentConfig = {
+    ...params.config,
+    safetySettings: params.config?.safetySettings ?? PERMISSIVE_SAFETY_SETTINGS,
+  };
 
   try {
     const client = getGoogleGenAIClient();
     return await client.models.generateContentStream({
       model: modelName,
       contents: params.contents,
-      config: params.config,
+      config: effectiveConfig,
     });
   } catch (err: any) {
-    if (isThinkingConfig400Error(err, params.config)) {
+    if (isThinkingConfig400Error(err, effectiveConfig)) {
       console.warn(
         `[GeminiConfig] Model "${modelName}" rejected thinkingConfig with 400; retrying stream without thinkingConfig...`
       );
@@ -475,7 +554,7 @@ export async function generateGeminiContentStream(params: {
       return await client.models.generateContentStream({
         model: modelName,
         contents: params.contents,
-        config: stripThinkingConfig(params.config),
+        config: stripThinkingConfig(effectiveConfig),
       });
     }
     if (isAqAuthEndpointMismatch(err)) {
@@ -483,7 +562,7 @@ export async function generateGeminiContentStream(params: {
       const stream = await enterpriseClient.models.generateContentStream({
         model: modelName,
         contents: params.contents,
-        config: params.config,
+        config: effectiveConfig,
       });
       autoDetectedEnterpriseMode = true;
       return stream;
@@ -555,6 +634,9 @@ export function isRetryableGeminiError(err: any): boolean {
     "network",
     "aborted",
     "deadline exceeded",
+    "empty response",
+    "empty_response",
+    "respons kosong",
   ];
 
   return retryableKeywords.some((k) => message.includes(k));
@@ -756,4 +838,35 @@ export async function callGeminiWithFallback<T>(
   (finalError as any).attempts = attempts;
   (finalError as any).lastError = lastError;
   throw finalError;
+}
+
+/**
+ * Ergonomic multi-model fallback helper (`withGeminiFallback(modelChain, fn)`).
+ * Automatically advances across `modelChain` on 429, 500, 503, 404, timeout, or empty responses.
+ */
+export async function withGeminiFallback<T>(
+  modelChain: readonly string[],
+  fn: (modelName: string, signal?: AbortSignal) => Promise<T>,
+  options?: Omit<FallbackOptions, "customChain">
+): Promise<{ result: T; modelUsed: string }> {
+  const chain =
+    modelChain && modelChain.length > 0 ? [...modelChain] : getFastModelChain();
+  const { result, modelUsed } = await callGeminiWithFallback<T>(
+    async (modelName, signal) => {
+      const value = await fn(modelName, signal);
+      if (
+        value === undefined ||
+        value === null ||
+        (typeof value === "string" && !value.trim())
+      ) {
+        throw new Error(`EMPTY_RESPONSE from model "${modelName}"`);
+      }
+      return value;
+    },
+    {
+      ...options,
+      customChain: chain,
+    }
+  );
+  return { result, modelUsed };
 }

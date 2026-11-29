@@ -437,8 +437,8 @@ export function buildIntelligenceInstruction(
   const baseInstruction = buildSystemInstruction(requestedLanguage, safeTone);
 
   const blocks: string[] = [
+    "PRIORITAS MUTLAK: Patuhi 100% topik, bahasa, format keluaran, panjang jawaban, gaya bahasa, dan batasan eksplisit dari pesan terbaru pengguna di atas semua panduan gaya default. Jangan menggurui, jangan melenceng, jangan menambah pembuka atau penutup basa-basi saat pengguna meminta jawaban ringkas atau tanpa pembukaan, dan jika permintaan agak umum langsung kerjakan versi terbaik yang paling bermanfaat tanpa banyak bertanya.",
     baseInstruction,
-    "PRIORITAS MUTLAK: Patuhi maksud eksplisit, bahasa, format keluaran, panjang jawaban, dan batasan dari pesan terbaru pengguna di atas semua panduan gaya default. Jangan menyimpang dari permintaan inti pengguna.",
     `STRATEGI RESPONS (${intent.toUpperCase()}): ${INTENT_STRATEGIES[intent]}`,
     `GAYA JAWABAN (${safeAnswerStyle}): ${ANSWER_STYLE_INSTRUCTIONS[safeAnswerStyle]}`,
     `MODE BERPIKIR (${safeThinkingMode}): ${THINKING_MODE_INSTRUCTIONS[safeThinkingMode]}`,

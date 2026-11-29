@@ -7,10 +7,19 @@ import ffmpegStaticPath from "ffmpeg-static";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { Type, type FunctionDeclaration, type Tool } from "@google/genai";
 import {
+  PERMISSIVE_SAFETY_SETTINGS,
+  getFastModelChain,
   getGeminiApiKey,
   getGoogleGenAIClient,
+  logAxiomaFatal,
   sanitizeGeminiErrorMessage,
+  withGeminiFallback,
 } from "./geminiModels";
+import {
+  normalizeInfographicData,
+  renderInfographicSvg,
+  type InfographicData,
+} from "./services/infographicRenderer";
 import { detectDirectMediaIntent } from "./utils/mediaIntentDetector";
 import {
   buildStrictVisualPrompt,
@@ -789,6 +798,7 @@ export async function generateImageWithGemini(
             imageConfig: {
               aspectRatio: resolvedRatio,
             },
+            safetySettings: PERMISSIVE_SAFETY_SETTINGS,
             ...(options?.signal ? { abortSignal: options.signal } : {}),
           },
         });
@@ -1247,6 +1257,23 @@ export async function generateVideoWithGemini(
  * - Supports both `application/json` (`data.result.image` base64) and binary `image/*` responses.
  * - Uploads image buffer to Supabase Storage (`images/<timestamp>-<uuid>.jpg`) and falls back to `data:${mimeType};base64,${base64}` if storage fails.
  */
+const CLOUDFLARE_IMAGE_FALLBACK_MODELS: readonly string[] = [
+  "@cf/black-forest-labs/flux-1-schnell",
+  "@cf/bytedance/stable-diffusion-xl-lightning",
+  "@cf/stabilityai/stable-diffusion-xl-base-1.0",
+];
+
+function resolveCloudflareImageModelChain(): string[] {
+  const primary = getActiveCloudflareImageModel();
+  const chain: string[] = [primary];
+  for (const fb of CLOUDFLARE_IMAGE_FALLBACK_MODELS) {
+    if (!chain.includes(fb)) {
+      chain.push(fb);
+    }
+  }
+  return chain;
+}
+
 export async function generateImageWithCloudflare(
   prompt: string,
   aspectRatio?: string,
@@ -1265,12 +1292,14 @@ export async function generateImageWithCloudflare(
 
   const accountId = (process.env.CLOUDFLARE_ACCOUNT_ID || "").trim();
   const apiToken = (process.env.CLOUDFLARE_API_TOKEN || "").trim();
-  const model = getActiveCloudflareImageModel();
+  const modelChain = resolveCloudflareImageModelChain();
   const resolvedRatio = normalizeImageAspectRatio(aspectRatio, cleanPrompt);
 
   if (!accountId || !apiToken) {
-    console.error("[CloudflareImageError]", {
-      model,
+    logAxiomaFatal({
+      feature: "image_generation",
+      provider: "cloudflare",
+      model: modelChain[0],
       status: 500,
       message: "Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN in environment.",
     });
@@ -1283,9 +1312,7 @@ export async function generateImageWithCloudflare(
     });
   }
 
-  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`;
-  const isFluxModel = model.toLowerCase().includes("flux");
-  const fluxDims: { width: number; height: number } =
+  const dims: { width: number; height: number } =
     resolvedRatio === "16:9"
       ? { width: 1024, height: 576 }
       : resolvedRatio === "9:16"
@@ -1295,192 +1322,226 @@ export async function generateImageWithCloudflare(
       : resolvedRatio === "3:4"
       ? { width: 768, height: 1024 }
       : { width: 1024, height: 1024 };
-  const primaryRequestBody = isFluxModel
-    ? resolvedRatio === "1:1"
-      ? { prompt: cleanPrompt, steps: 8 }
-      : { prompt: cleanPrompt, steps: 8, width: fluxDims.width, height: fluxDims.height }
-    : { prompt: cleanPrompt };
 
-  const controller = new AbortController();
-  const onParentAbort = () => controller.abort();
-  options?.signal?.addEventListener("abort", onParentAbort, { once: true });
-  const timeoutId = setTimeout(() => controller.abort(), 35_000);
+  let lastErr: any = null;
+  let lastModel = modelChain[0]!;
 
-  try {
-    let res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(primaryRequestBody),
-      signal: controller.signal,
-    });
-
-    // If model schema rejects custom width/height with 400, immediately retry clean default body
-    if (!res.ok && res.status === 400 && isFluxModel && resolvedRatio !== "1:1") {
-      res = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ prompt: cleanPrompt, steps: 8 }),
-        signal: controller.signal,
-      });
-    }
-
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => "");
-      const safeErrDetails = sanitizeMediaSecretString(errBody).slice(0, 600);
-      console.error("[CloudflareImageError]", {
-        model,
-        status: res.status,
-        statusText: res.statusText,
-        details: safeErrDetails,
-      });
-      throw new GeminiMediaError({
-        code: res.status === 429 || res.status === 403 ? "media_billing_or_quota" : "media_gen_failed",
-        httpStatus: res.status >= 400 && res.status < 600 ? res.status : 502,
-        mediaType: "image",
-        userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
-        debugReason: `Cloudflare HTTP ${res.status}: ${safeErrDetails}`,
-      });
-    }
-
-    const contentType = (res.headers.get("content-type") || "").toLowerCase();
-    let imageBuffer: Buffer;
-    let mimeType = "image/jpeg";
-
-    if (contentType.includes("application/json")) {
-      const data = (await res.json()) as any;
-      if (data?.success === false) {
-        const cfErrors = sanitizeMediaSecretString(JSON.stringify(data?.errors || data)).slice(
-          0,
-          500
-        );
-        console.error("[CloudflareImageError]", {
-          model,
-          status: res.status,
-          details: cfErrors,
-        });
-        throw new GeminiMediaError({
-          code: "media_gen_failed",
-          httpStatus: 502,
-          mediaType: "image",
-          userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
-          debugReason: `Cloudflare JSON error: ${cfErrors}`,
-        });
-      }
-
-      const rawB64 = typeof data?.result?.image === "string" ? data.result.image.trim() : "";
-      const cleanBase64 = rawB64.includes(",") ? rawB64.split(",")[1] || "" : rawB64;
-      if (!cleanBase64 || cleanBase64.length < 64) {
-        console.error("[CloudflareImageError]", {
-          model,
-          status: res.status,
-          details: "Cloudflare JSON response did not contain data.result.image base64.",
-        });
-        throw new GeminiMediaError({
-          code: "media_gen_failed",
-          httpStatus: 502,
-          mediaType: "image",
-          userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
-          debugReason: "Empty data.result.image from Cloudflare Workers AI",
-        });
-      }
-
-      imageBuffer = Buffer.from(cleanBase64, "base64");
-      mimeType = "image/jpeg";
-    } else if (contentType.startsWith("image/")) {
-      const arrayBuf = await res.arrayBuffer();
-      imageBuffer = Buffer.from(arrayBuf);
-      mimeType = contentType.split(";")[0]?.trim() || "image/jpeg";
-    } else {
-      const arrayBuf = await res.arrayBuffer();
-      imageBuffer = Buffer.from(arrayBuf);
-      mimeType = "image/jpeg";
-    }
-
-    if (!imageBuffer || imageBuffer.byteLength < 256) {
-      console.error("[CloudflareImageError]", {
-        model,
-        status: res.status,
-        details: `Invalid image payload size (${imageBuffer?.byteLength || 0} bytes)`,
-      });
-      throw new GeminiMediaError({
-        code: "media_gen_failed",
-        httpStatus: 502,
-        mediaType: "image",
-        userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
-        debugReason: "Cloudflare returned empty binary image buffer",
-      });
-    }
-
-    const base64 = imageBuffer.toString("base64");
-    if (!options?.skipStorageUpload) {
-      const storagePath = `images/${Date.now()}-${randomUUID()}.jpg`;
-      const uploadedUrl = await uploadBufferToSupabaseMedia({
-        buffer: imageBuffer,
-        storagePath,
-        contentType: mimeType,
-      });
-
-      if (uploadedUrl) {
-        return {
-          url: uploadedUrl,
-          mimeType,
-          base64,
-          buffer: imageBuffer,
-          modelUsed: model,
-          aspectRatio: resolvedRatio,
-          storage: "supabase",
-        };
-      }
-
-      console.warn(
-        `[GeminiMediaStorage] Supabase upload unavailable; using inline base64 fallback for Cloudflare image (${imageBuffer.byteLength} bytes).`
-      );
-    }
-
-    return {
-      url: `data:${mimeType};base64,${base64}`,
-      mimeType,
-      base64,
-      buffer: imageBuffer,
-      modelUsed: model,
-      aspectRatio: resolvedRatio,
-      storage: "data-url",
-    };
-  } catch (err: any) {
-    if (err instanceof GeminiMediaError) {
-      throw err;
-    }
-    const safeMsg = sanitizeMediaSecretString(err?.message || err);
-    console.error("[CloudflareImageError]", {
-      model,
-      message: safeMsg,
-    });
+  for (const model of modelChain) {
+    lastModel = model;
     if (options?.signal?.aborted) {
       throw new GeminiMediaError({
         code: "media_aborted",
         httpStatus: 499,
         mediaType: "image",
         userMessage: "Pembuatan gambar dibatalkan.",
-        debugReason: safeMsg,
+        debugReason: "Aborted before Cloudflare model attempt",
       });
     }
-    throw new GeminiMediaError({
+
+    const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`;
+    const isFluxModel = model.toLowerCase().includes("flux");
+    const primaryRequestBody = isFluxModel
+      ? resolvedRatio === "1:1"
+        ? { prompt: cleanPrompt, steps: 8 }
+        : { prompt: cleanPrompt, steps: 8, width: dims.width, height: dims.height }
+      : resolvedRatio === "1:1"
+        ? { prompt: cleanPrompt }
+        : { prompt: cleanPrompt, width: dims.width, height: dims.height };
+
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    options?.signal?.addEventListener("abort", onParentAbort, { once: true });
+    const timeoutId = setTimeout(() => controller.abort(), 35_000);
+
+    try {
+      let res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(primaryRequestBody),
+        signal: controller.signal,
+      });
+
+      // If model schema rejects custom width/height with 400, immediately retry clean default body
+      if (!res.ok && res.status === 400 && resolvedRatio !== "1:1") {
+        res = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(
+            isFluxModel ? { prompt: cleanPrompt, steps: 8 } : { prompt: cleanPrompt }
+          ),
+          signal: controller.signal,
+        });
+      }
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => "");
+        const safeErrDetails = sanitizeMediaSecretString(errBody).slice(0, 600);
+        console.warn("[CloudflareImageFallback]", {
+          model,
+          status: res.status,
+          details: safeErrDetails,
+        });
+        lastErr = new GeminiMediaError({
+          code:
+            res.status === 429 || res.status === 403
+              ? "media_billing_or_quota"
+              : "media_gen_failed",
+          httpStatus: res.status >= 400 && res.status < 600 ? res.status : 502,
+          mediaType: "image",
+          userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
+          debugReason: `Cloudflare HTTP ${res.status} (${model}): ${safeErrDetails}`,
+        });
+        continue;
+      }
+
+      const contentType = (res.headers.get("content-type") || "").toLowerCase();
+      let imageBuffer: Buffer;
+      let mimeType = "image/jpeg";
+
+      if (contentType.includes("application/json")) {
+        const data = (await res.json()) as any;
+        if (data?.success === false) {
+          const cfErrors = sanitizeMediaSecretString(JSON.stringify(data?.errors || data)).slice(
+            0,
+            500
+          );
+          console.warn("[CloudflareImageFallback]", { model, details: cfErrors });
+          lastErr = new GeminiMediaError({
+            code: "media_gen_failed",
+            httpStatus: 502,
+            mediaType: "image",
+            userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
+            debugReason: `Cloudflare JSON error (${model}): ${cfErrors}`,
+          });
+          continue;
+        }
+
+        const rawB64 = typeof data?.result?.image === "string" ? data.result.image.trim() : "";
+        const cleanBase64 = rawB64.includes(",") ? rawB64.split(",")[1] || "" : rawB64;
+        if (!cleanBase64 || cleanBase64.length < 64) {
+          lastErr = new GeminiMediaError({
+            code: "media_gen_failed",
+            httpStatus: 502,
+            mediaType: "image",
+            userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
+            debugReason: `Empty data.result.image from Cloudflare (${model})`,
+          });
+          continue;
+        }
+
+        imageBuffer = Buffer.from(cleanBase64, "base64");
+        mimeType = "image/jpeg";
+      } else if (contentType.startsWith("image/")) {
+        const arrayBuf = await res.arrayBuffer();
+        imageBuffer = Buffer.from(arrayBuf);
+        mimeType = contentType.split(";")[0]?.trim() || "image/jpeg";
+      } else {
+        const arrayBuf = await res.arrayBuffer();
+        imageBuffer = Buffer.from(arrayBuf);
+        mimeType = "image/jpeg";
+      }
+
+      if (!imageBuffer || imageBuffer.byteLength < 256) {
+        lastErr = new GeminiMediaError({
+          code: "media_gen_failed",
+          httpStatus: 502,
+          mediaType: "image",
+          userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
+          debugReason: `Cloudflare returned empty binary image buffer (${model})`,
+        });
+        continue;
+      }
+
+      const base64 = imageBuffer.toString("base64");
+      if (!options?.skipStorageUpload) {
+        try {
+          const storagePath = `images/${Date.now()}-${randomUUID()}.jpg`;
+          const uploadedUrl = await uploadBufferToSupabaseMedia({
+            buffer: imageBuffer,
+            storagePath,
+            contentType: mimeType,
+          });
+
+          if (uploadedUrl) {
+            return {
+              url: uploadedUrl,
+              mimeType,
+              base64,
+              buffer: imageBuffer,
+              modelUsed: model,
+              aspectRatio: resolvedRatio,
+              storage: "supabase",
+            };
+          }
+        } catch (storageErr) {
+          console.warn("[IMAGE_STORAGE_SKIP]", sanitizeMediaSecretString(storageErr));
+        }
+
+        console.warn(
+          `[GeminiMediaStorage] Supabase upload unavailable; using inline base64 fallback for Cloudflare image (${imageBuffer.byteLength} bytes).`
+        );
+      }
+
+      return {
+        url: `data:${mimeType};base64,${base64}`,
+        mimeType,
+        base64,
+        buffer: imageBuffer,
+        modelUsed: model,
+        aspectRatio: resolvedRatio,
+        storage: "data-url",
+      };
+    } catch (err: any) {
+      if (options?.signal?.aborted) {
+        throw new GeminiMediaError({
+          code: "media_aborted",
+          httpStatus: 499,
+          mediaType: "image",
+          userMessage: "Pembuatan gambar dibatalkan.",
+          debugReason: sanitizeMediaSecretString(err?.message || err),
+        });
+      }
+      const safeMsg = sanitizeMediaSecretString(err?.message || err);
+      console.warn("[CloudflareImageFallback]", { model, message: safeMsg });
+      lastErr =
+        err instanceof GeminiMediaError
+          ? err
+          : new GeminiMediaError({
+              code: "media_gen_failed",
+              httpStatus: 502,
+              mediaType: "image",
+              userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
+              debugReason: `${model}: ${safeMsg}`,
+            });
+    } finally {
+      clearTimeout(timeoutId);
+      options?.signal?.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  logAxiomaFatal({
+    feature: "image_generation",
+    provider: "cloudflare",
+    model: lastModel,
+    status: lastErr?.httpStatus ?? 502,
+    message: lastErr?.debugReason || lastErr?.message || "All Cloudflare image models failed",
+  });
+  throw (
+    lastErr ||
+    new GeminiMediaError({
       code: "media_gen_failed",
       httpStatus: 502,
       mediaType: "image",
       userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
-      debugReason: safeMsg,
-    });
-  } finally {
-    clearTimeout(timeoutId);
-    options?.signal?.removeEventListener("abort", onParentAbort);
-  }
+      debugReason: "All Cloudflare image fallback models failed",
+    })
+  );
 }
 
 /**
@@ -1609,7 +1670,6 @@ async function planSlideshowStoryboard(
     return fallbackScenes;
   }
 
-  const flashModel = (process.env.GEMINI_FLASH_MODEL || "gemini-2.5-flash").trim();
   const storyboardInstruction = [
     `Break the following video concept into a JSON array of EXACTLY ${sceneCount} sequential, visually coherent English cinematic scene descriptions for an AI image generator.`,
     "Rules:",
@@ -1623,17 +1683,29 @@ async function planSlideshowStoryboard(
 
   try {
     const ai = getGoogleGenAIClient();
-    const response = await ai.models.generateContent({
-      model: flashModel,
-      contents: storyboardInstruction,
-      config: {
-        responseMimeType: "application/json",
-        temperature: 0.5,
-        ...(signal ? { abortSignal: signal } : {}),
+    const { result: rawModelText } = await withGeminiFallback(
+      getFastModelChain(),
+      async (modelName, stepSignal) => {
+        const response = await ai.models.generateContent({
+          model: modelName,
+          contents: storyboardInstruction,
+          config: {
+            responseMimeType: "application/json",
+            temperature: 0.5,
+            safetySettings: PERMISSIVE_SAFETY_SETTINGS,
+            ...(stepSignal ? { abortSignal: stepSignal } : {}),
+          },
+        });
+        return String(response?.text || "");
       },
-    });
+      {
+        abortSignal: signal,
+        timeoutMs: 25_000,
+        purpose: "slideshow_storyboard",
+      }
+    );
 
-    const rawText = String(response?.text || "")
+    const rawText = rawModelText
       .trim()
       .replace(/^```(?:json)?\s*/i, "")
       .replace(/\s*```$/i, "")
@@ -2339,6 +2411,7 @@ export function sanitizeSvg(rawSvg: string): string {
 export interface GeneratedInfographicResult {
   svg: string;
   url: string;
+  publicUrl: string | null;
   title: string;
   topic: string;
   language: string;
@@ -2348,7 +2421,100 @@ export interface GeneratedInfographicResult {
   storage: "supabase" | "data-url";
 }
 
-export async function generateInfographicSvg(params: {
+function tryParseInfographicJson(rawText: string): Record<string, unknown> | null {
+  const cleaned = String(rawText || "")
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!cleaned) return null;
+
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Try extracting the outermost JSON object
+  }
+
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const sliced = cleaned.slice(firstBrace, lastBrace + 1);
+      const parsed = JSON.parse(sliced);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function buildFallbackInfographicFromText(
+  rawText: string,
+  title: string,
+  topic: string,
+  language: string
+): InfographicData {
+  const lines = String(rawText || "")
+    .replace(/```[\s\S]*?```/g, "")
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[-*•\d.)\s]+/, "").trim())
+    .filter((l) => l.length >= 12 && l.length <= 120 && !l.startsWith("{") && !l.startsWith("}"));
+
+  const summaryCandidate = lines[0] || "";
+  const bulletPool = lines.slice(1, 13);
+  const sections =
+    bulletPool.length >= 4
+      ? [
+          {
+            icon: "info" as const,
+            heading: language.startsWith("en") ? "Core Overview" : "Gambaran Utama",
+            points: bulletPool.slice(0, 3),
+          },
+          {
+            icon: "alert" as const,
+            heading: language.startsWith("en") ? "Key Factors" : "Faktor & Poin Penting",
+            points: bulletPool.slice(3, 6).length > 0 ? bulletPool.slice(3, 6) : bulletPool.slice(0, 3),
+          },
+          {
+            icon: "shield" as const,
+            heading: language.startsWith("en") ? "Practical Guidance" : "Panduan Praktis",
+            points: bulletPool.slice(6, 9).length > 0 ? bulletPool.slice(6, 9) : bulletPool.slice(0, 3),
+          },
+          {
+            icon: "check" as const,
+            heading: language.startsWith("en") ? "Key Actions" : "Langkah Utama",
+            points: bulletPool.slice(9, 12).length > 0 ? bulletPool.slice(9, 12) : bulletPool.slice(0, 3),
+          },
+        ]
+      : undefined;
+
+  return normalizeInfographicData(
+    {
+      title,
+      subtitle: topic,
+      ...(summaryCandidate ? { summary: summaryCandidate } : {}),
+      ...(sections ? { sections } : {}),
+    },
+    title,
+    topic,
+    language
+  );
+}
+
+/**
+ * Generates a 100% accurate, layout-safe vector SVG infographic:
+ * 1. Requests strict structured JSON (`InfographicData`) from Gemini via `withGeminiFallback`
+ *    with `responseMimeType: "application/json"`, `temperature: 0.25`, and `PERMISSIVE_SAFETY_SETTINGS`.
+ * 2. Defensively parses JSON (with 1x auto-repair retry, then text-derived fallback if needed).
+ * 3. Deterministically renders SVG via `renderInfographicSvg(data)` (zero LLM `<svg>` hallucinations).
+ * 4. Runs non-blocking Supabase Storage upload wrapped in `try/catch` so storage errors NEVER fail delivery.
+ */
+export async function generateInfographicWithGemini(params: {
   title: string;
   topic: string;
   language?: string;
@@ -2369,12 +2535,7 @@ export async function generateInfographicSvg(params: {
 
   const language = (params.language || "id").trim().toLowerCase() || "id";
   const layout = normalizeInfographicLayout(params.layout, `${title} ${topic}`);
-  const isWideLayout = layout === "landscape" || layout === "flowchart";
-  const viewBox = isWideLayout ? "0 0 1400 900" : "0 0 1080 1350";
-  const canvasWidth = isWideLayout ? 1400 : 1080;
-  const canvasHeight = isWideLayout ? 900 : 1350;
-  const aspectRatio: "16:9" | "4:3" | "3:4" = isWideLayout ? "16:9" : "3:4";
-  const flashModel = (process.env.GEMINI_FLASH_MODEL || "gemini-2.5-flash").trim();
+  const aspectRatio: "16:9" | "4:3" | "3:4" = "3:4";
 
   const langLabel =
     language.startsWith("en")
@@ -2389,70 +2550,156 @@ export async function generateInfographicSvg(params: {
               ? "Mandarin Chinese"
               : "Indonesian";
 
-  const svgPrompt = [
-    `Create ONE complete, standalone, publication-grade vector SVG infographic.`,
-    `Title: "${title}"`,
-    `Topic & Key Content: ${topic}`,
-    `Language for ALL text inside SVG: ${langLabel} (${language})`,
-    `Layout style: ${layout}`,
+  const jsonPrompt = [
+    `Generate strictly valid JSON matching the exact InfographicData schema below for an educational infographic.`,
+    `Requested Title: "${title}"`,
+    `Requested Topic & Details: ${topic}`,
+    `Language for ALL text values: ${langLabel} (${language})`,
     "",
-    "STRICT TECHNICAL & VISUAL RULES:",
-    `1. Root element MUST be <svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}" width="${canvasWidth}" height="${canvasHeight}">.`,
-    `2. Use ONLY clean vector shapes (<rect>, <circle>, <line>, <path>, <polygon>, <polyline>, <g>, <defs>, <linearGradient>, <marker>) and <text>/<tspan>.`,
-    `3. Global font stack: font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif".`,
-    `4. NEVER use <foreignObject>, external images (<image>, http://, https://), <script>, or CSS @import.`,
-    `5. TYPOGRAPHY & NO OVERLAP (CRITICAL):`,
-    `   - Use generous outer margins (48px) and inner card padding (24px–28px).`,
-    `   - Break multi-line text explicitly using multiple <tspan x="..." dy="24"> lines so NO line ever overflows its card width!`,
-    `   - Keep each bullet concise (max 45–55 characters per line) and reserve enough vertical card height for every line.`,
-    `   - Leave clear vertical gaps (20px–28px) between cards and boxes.`,
-    `6. VISUAL DESIGN:`,
-    `   - High-contrast modern dark-slate or crisp off-white palette with cohesive accent colors (#4f46e5 indigo, #0ea5e9 sky, #10b981 emerald, #f59e0b amber), rounded cards (rx="18"), numbered badges, clean vector icons, and directional arrows (<marker> arrowheads) for flows/processes.`,
-    `   - Include header banner with title + subtitle, structured grid cards or ${layout} diagram nodes, and a concise footer takeaway bar.`,
-    `   - Every scientific, technical, or educational term MUST be 100% accurate and spelled properly in ${langLabel}.`,
-    `7. Output ONLY the raw <svg ...>...</svg> markup with no markdown fences and no commentary.`,
+    "REQUIRED JSON SCHEMA (output ONLY raw JSON object, no markdown fences, no commentary):",
+    "{",
+    '  "title": "string (max 55 chars, exact language of user)",',
+    '  "subtitle": "string (max 105 chars, concise explanatory subtitle)",',
+    '  "categoryBadge": "string (2-3 uppercase words, e.g. EDUKASI KESEHATAN, SAINS, TEKNOLOGI, BISNIS)",',
+    '  "theme": "health | science | tech | business | education",',
+    '  "summary": "string (1-2 clear core sentences, max 170 chars)",',
+    '  "highlights": [',
+    '    { "value": "short stat or key term (max 20 chars)", "label": "concise explanation (max 45 chars)" },',
+    '    { "value": "...", "label": "..." },',
+    '    { "value": "...", "label": "..." }',
+    "  ],",
+    '  "sections": [',
+    '    { "icon": "info | alert | heart | shield | check | chart | bulb | clock", "heading": "max 40 chars", "points": ["concrete fact max 88 chars", "...", "..."] }',
+    "  ],",
+    '  "takeaway": "string (actionable closing insight, max 150 chars)",',
+    '  "footerNote": "Disusun oleh Axioma AI"',
+    "}",
+    "",
+    "STRICT CONTENT RULES:",
+    "1. `highlights` MUST contain EXACTLY 3 items with accurate, concrete facts/numbers/terms.",
+    "2. `sections` MUST contain 4 to 6 structured cards, each with 3 to 4 concrete, accurate bullet points (each max 88 chars).",
+    "3. Every medical, scientific, legal, or technical term MUST be 100% accurate and properly spelled in " + langLabel + ".",
+    "4. Stay 100% faithful to the requested topic; do NOT invent unrelated subjects or placeholder lorem ipsum.",
   ].join("\n");
+
+  let modelUsed = getFastModelChain()[0]!;
+  let rawResponseText = "";
+  let parsedObj: Record<string, unknown> | null = null;
 
   try {
     const ai = getGoogleGenAIClient();
-    const response = await ai.models.generateContent({
-      model: flashModel,
-      contents: svgPrompt,
-      config: {
-        temperature: 0.35,
-        maxOutputTokens: 8192,
-        ...(params.signal ? { abortSignal: params.signal } : {}),
+    const firstPass = await withGeminiFallback(
+      getFastModelChain(),
+      async (modelName, stepSignal) => {
+        const res = await ai.models.generateContent({
+          model: modelName,
+          contents: jsonPrompt,
+          config: {
+            responseMimeType: "application/json",
+            temperature: 0.25,
+            maxOutputTokens: 4096,
+            safetySettings: PERMISSIVE_SAFETY_SETTINGS,
+            ...(stepSignal ? { abortSignal: stepSignal } : {}),
+          },
+        });
+        const text = String(res?.text || "").trim();
+        if (!text) {
+          throw new Error(`EMPTY_RESPONSE from ${modelName}`);
+        }
+        return text;
       },
-    });
+      {
+        abortSignal: params.signal,
+        timeoutMs: 30_000,
+        purpose: "infographic_json",
+      }
+    );
 
-    const rawText = String(response?.text || "");
-    const cleanSvg = sanitizeSvg(rawText);
+    modelUsed = firstPass.modelUsed;
+    rawResponseText = firstPass.result;
+    parsedObj = tryParseInfographicJson(rawResponseText);
 
-    if (!cleanSvg || !cleanSvg.toLowerCase().includes("<svg") || cleanSvg.length < 180) {
-      throw new Error("Infographic generator returned empty or invalid SVG markup.");
+    // 1x automatic JSON repair retry if model emitted malformed JSON
+    if (!parsedObj && rawResponseText) {
+      try {
+        const repairPass = await withGeminiFallback(
+          getFastModelChain(),
+          async (modelName, stepSignal) => {
+            const repairRes = await ai.models.generateContent({
+              model: modelName,
+              contents: `Repair the following broken JSON into a single strictly valid JSON object matching the InfographicData schema (title, subtitle, categoryBadge, theme, summary, highlights[3], sections[4..6], takeaway, footerNote). Output ONLY valid JSON:\n\n${rawResponseText.slice(0, 6000)}`,
+              config: {
+                responseMimeType: "application/json",
+                temperature: 0.1,
+                maxOutputTokens: 4096,
+                safetySettings: PERMISSIVE_SAFETY_SETTINGS,
+                ...(stepSignal ? { abortSignal: stepSignal } : {}),
+              },
+            });
+            return String(repairRes?.text || "").trim();
+          },
+          {
+            abortSignal: params.signal,
+            timeoutMs: 20_000,
+            purpose: "infographic_json_repair",
+          }
+        );
+        parsedObj = tryParseInfographicJson(repairPass.result);
+      } catch (repairErr) {
+        console.warn(
+          "[INFOGRAPHIC_JSON_REPAIR_SKIP]",
+          sanitizeMediaSecretString(repairErr)
+        );
+      }
     }
+  } catch (err: any) {
+    if (params.signal?.aborted) {
+      throw classifyAndLogGeminiMediaError(err, "image", modelUsed);
+    }
+    logAxiomaFatal({
+      feature: "infographic_generation",
+      provider: "gemini",
+      model: modelUsed,
+      status: err?.status ?? err?.statusCode ?? "n/a",
+      message: err?.message || err,
+    });
+  }
 
-    const svgBuffer = Buffer.from(cleanSvg, "utf8");
+  const normalizedData: InfographicData = parsedObj
+    ? normalizeInfographicData(parsedObj, title, topic, language)
+    : buildFallbackInfographicFromText(rawResponseText, title, topic, language);
+
+  const rawRenderedSvg = renderInfographicSvg(normalizedData);
+  const cleanSvg = sanitizeSvg(rawRenderedSvg) || rawRenderedSvg;
+
+  const svgBuffer = Buffer.from(cleanSvg, "utf8");
+  let uploadedUrl: string | null = null;
+  try {
     const storagePath = `infographics/${Date.now()}-${randomUUID()}.svg`;
-    const uploadedUrl = await uploadBufferToSupabaseMedia({
+    uploadedUrl = await uploadBufferToSupabaseMedia({
       buffer: svgBuffer,
       storagePath,
       contentType: "image/svg+xml",
     });
-
-    const fallbackDataUrl = `data:image/svg+xml;base64,${svgBuffer.toString("base64")}`;
-    return {
-      svg: cleanSvg,
-      url: uploadedUrl || fallbackDataUrl,
-      title,
-      topic,
-      language,
-      layout,
-      aspectRatio,
-      modelUsed: flashModel,
-      storage: uploadedUrl ? "supabase" : "data-url",
-    };
-  } catch (err: any) {
-    throw classifyAndLogGeminiMediaError(err, "image", flashModel);
+  } catch (storageErr) {
+    console.warn("[INFOGRAPHIC_STORAGE_SKIP]", sanitizeMediaSecretString(storageErr));
+    uploadedUrl = null;
   }
+
+  const fallbackDataUrl = `data:image/svg+xml;base64,${svgBuffer.toString("base64")}`;
+  return {
+    svg: cleanSvg,
+    url: uploadedUrl || fallbackDataUrl,
+    publicUrl: uploadedUrl,
+    title: normalizedData.title,
+    topic,
+    language,
+    layout,
+    aspectRatio,
+    modelUsed,
+    storage: uploadedUrl ? "supabase" : "data-url",
+  };
 }
+
+/** Backwards-compatible alias for `generateInfographicWithGemini`. */
+export const generateInfographicSvg = generateInfographicWithGemini;

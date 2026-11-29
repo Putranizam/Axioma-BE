@@ -19,6 +19,62 @@ function resolveFastRouterChain(): string[] {
 
 export type RoutedMediaType = "none" | "image" | "video" | "infographic";
 
+export type DeterministicRequestIntent = "infographic" | "video" | "image" | "text";
+
+const RAW_CODE_OR_TEXT_REQUEST_REGEX =
+  /\b(kode\s+(html|svg|mermaid|react|css|js|javascript|typescript|python)|html\s+code|svg\s+code|mermaid|react\s+component|tulis(kan)?\s+(kode|script|skrip|naskah|artikel|esai|cerita|puisi|tabel|prompt)|buatkan\s+(kode|script|skrip|naskah|artikel|tabel|daftar|list|ringkasan\s+teks)|jelaskan|terjemahkan|translate|analisis\s+teks|tanpa\s+gambar)\b/i;
+
+const INFOGRAPHIC_INTENT_REGEX =
+  /\b(infografis|infographic|poster\s+edukasi|bagan|diagram|flowchart|flow\s*chart|mind\s?map|peta\s+konsep|ringkasan\s+visual|tabel\s+visual)\b/i;
+
+const VIDEO_INTENT_REGEX =
+  /\b(buat(kan|in)?|bikin(in)?|render|generate|create|make|hasilkan)\s+(sebuah\s+|satu\s+)?(video|vidio|klip|clip|animasi|animation|footage)\b|\b(video|vidio|animasi)\s+(tentang|mengenai|berdurasi|\d+\s*(detik|menit|sec|min))\b/i;
+
+const IMAGE_INTENT_REGEX =
+  /\b(buat(kan|in)?|bikin(in)?|gambar(kan|in)?|lukis(kan)?|ilustrasikan|foto(kan|in)?|desain(kan|in)?|generate|create|draw|paint|render)\s+(sebuah\s+|satu\s+|aku\s+|saya\s+)?(gambar|foto|ilustrasi|lukisan|karakter|wallpaper|logo|ikon|icon|potret|karikatur|sketsa|avatar|artwork|image|photo|picture|illustration|portrait)\b/i;
+
+/**
+ * Deterministic pre-routing & Function Calling guardrail:
+ * - `"infographic"`: infographic / educational poster / diagram / flowchart / mindmap (unless raw HTML/SVG/Mermaid/React code is requested).
+ * - `"video"`: explicit video / clip / animation creation request (not scripts/code).
+ * - `"image"`: explicit photo / illustration / character / wallpaper / logo request (never infographics or text/code).
+ * - `"text"`: text, tables, scripts, articles, translations, analysis, or code.
+ */
+export function resolveRequestIntent(userMessage: string): DeterministicRequestIntent {
+  const msg = String(userMessage || "").trim();
+  if (!msg) return "text";
+
+  // 1. Explicit raw code / script / article / text-table requests stay strictly text
+  if (
+    CODE_BLOCK_REGEX.test(msg) ||
+    /\b(html|svg\s+code|kode\s+svg|mermaid|react|javascript|typescript|python)\b/i.test(msg)
+  ) {
+    return "text";
+  }
+
+  // 2. Infographic takes absolute priority over raster image (never send infographics to FLUX)
+  if (INFOGRAPHIC_INTENT_REGEX.test(msg) && !PURE_TEXT_EXCLUSION_REGEX.test(msg)) {
+    return "infographic";
+  }
+
+  // 3. Explicit pure text/table/script/article requests never trigger media tools
+  if (RAW_CODE_OR_TEXT_REQUEST_REGEX.test(msg) || PURE_TEXT_EXCLUSION_REGEX.test(msg)) {
+    return "text";
+  }
+
+  // 4. Explicit video request
+  if (VIDEO_INTENT_REGEX.test(msg)) {
+    return "video";
+  }
+
+  // 5. Explicit raster image request
+  if (IMAGE_INTENT_REGEX.test(msg)) {
+    return "image";
+  }
+
+  return "text";
+}
+
 export interface MediaRouterHistoryTurn {
   role: "user" | "ai";
   content: string;

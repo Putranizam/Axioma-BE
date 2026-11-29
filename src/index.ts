@@ -47,6 +47,8 @@ import {
   isZeroQuotaError,
   modelCooldownUntil,
   COOLDOWN_DURATIONS,
+  PERMISSIVE_SAFETY_SETTINGS,
+  logAxiomaFatal,
 } from "./geminiModels";
 import {
   bindMediaSupabaseClient,
@@ -81,6 +83,8 @@ import {
   runUnifiedMultilingualMediaRouter,
   shouldInvokeMultilingualMediaRouter,
   buildLocalizedMediaFallbackReply,
+  resolveRequestIntent,
+  detectHeuristicLanguageCode,
   type MediaRouterHistoryTurn,
 } from "./services/multilingualMediaRouter";
 import {
@@ -629,17 +633,20 @@ function buildModelGenerationConfig(
     ? `${options.extraInstruction}\n\n${profile.systemInstruction}`
     : `${buildSystemInstruction("auto", "santai")}\n\n${profile.systemInstruction}`;
 
-  // Calibrate temperature strictly within 0.3–0.65 for high prompt adherence across all modes
-  const effectiveTemperature =
-    thinkingMode === "critical" || thinkingMode === "deep"
-      ? Math.min(profile.temperature, 0.4)
-      : Math.min(Math.max(profile.temperature, 0.3), 0.65);
+  // Calibrate temperature strictly: 0.3 for pro/architect/critical/deep, 0.55 for general/creative omni chat
+  const isPrecisionProfile =
+    thinkingMode === "critical" ||
+    thinkingMode === "deep" ||
+    profile.id === "axioma-architect" ||
+    profile.id === "axioma-pro";
+  const effectiveTemperature = isPrecisionProfile ? 0.3 : 0.55;
 
   return {
     systemInstruction: basePrompt,
     temperature: effectiveTemperature,
     topP: 0.9,
     maxOutputTokens: 8192,
+    safetySettings: PERMISSIVE_SAFETY_SETTINGS,
     ...(thinkingConfig ? { thinkingConfig } : {}),
     ...(options?.tools && options.tools.length > 0 ? { tools: options.tools } : {}),
     ...(options?.signal ? { abortSignal: options.signal } : {}),
@@ -1691,10 +1698,11 @@ export function buildNormalizedGeminiContents(
   const normalized: Array<{ role: "user" | "model"; text: string }> = [];
 
   for (const row of historyRows) {
-    // Strip massive inline base64 data URLs from historical turns so they never pollute token context
+    // Strip massive inline base64 data URLs and raw <svg>...</svg> from historical turns so they never pollute token context
     const rawText = (row.content || "")
-      .replace(/!\[([^\]]*)\]\(data:image\/[^)\s]+\)/gi, (_m, alt) => `[Visual sebelumnya: ${alt || "gambar"}]`)
-      .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{200,}/g, "[data gambar dihilangkan]");
+      .replace(/!\[([^\]]*)\]\(data:image\/[^)\s]+\)/gi, (_m, alt) => `[Media sebelumnya: ${alt || "visual"}]`)
+      .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{200,}/g, "[Media sebelumnya: visual]")
+      .replace(/<svg\b[\s\S]*?<\/svg>/gi, "[Media sebelumnya: infografis]");
     const text = rawText.trim();
     if (!text) continue;
     const role: "user" | "model" = row.role === "user" ? "user" : "model";
@@ -6602,17 +6610,23 @@ app.post(
         startHeartbeat();
       };
 
+      const deterministicIntent =
+        userContent && !hasAttachment && !req.body?.voice_mode
+          ? resolveRequestIntent(userContent)
+          : "text";
+
       const shouldRouteMedia = Boolean(
         userContent &&
-          shouldInvokeMultilingualMediaRouter({
-            userMessage: userContent,
-            recentMessages: recentMediaTurns,
-            lastMediaPrompt: priorMediaCtx?.lastMediaPrompt,
-            lastMediaType: priorMediaCtx?.lastMediaType,
-            forcedMediaType,
-            hasAttachment: hasAttachment || Boolean(req.body?.voice_mode),
-            signal,
-          })
+          (deterministicIntent !== "text" ||
+            shouldInvokeMultilingualMediaRouter({
+              userMessage: userContent,
+              recentMessages: recentMediaTurns,
+              lastMediaPrompt: priorMediaCtx?.lastMediaPrompt,
+              lastMediaType: priorMediaCtx?.lastMediaType,
+              forcedMediaType,
+              hasAttachment: hasAttachment || Boolean(req.body?.voice_mode),
+              signal,
+            }))
       );
 
       let routedMediaDecision: Awaited<ReturnType<typeof runUnifiedMultilingualMediaRouter>> | null =
@@ -6630,9 +6644,50 @@ app.post(
         });
       }
 
-      const isImageRequest = routedMediaDecision?.mediaType === "image";
+      // Deterministic guardrail (anti salah kamar):
+      // Infographics MUST ALWAYS go to `generate_infographic` and NEVER to Cloudflare FLUX (`generate_image`).
+      if (deterministicIntent === "infographic" && userContent) {
+        const detectedLang =
+          routedMediaDecision?.detectedLanguage || detectHeuristicLanguageCode(userContent);
+        const cleanTitle =
+          routedMediaDecision?.mediaTitle?.trim() ||
+          userContent
+            .replace(/^(hai|halo|tolong|mohon|bisa|coba|buatkan|buatin|bikinin|aku|saya|dong|ya|yuk|infografis|infographic|tentang|mengenai|soal)\s+/gi, "")
+            .trim()
+            .slice(0, 55) ||
+          "Infografis";
+        routedMediaDecision = {
+          detectedLanguage: detectedLang,
+          mediaType: "infographic",
+          needsClarification: false,
+          mediaTitle: cleanTitle,
+          mediaPrompt: routedMediaDecision?.mediaPrompt?.trim() || userContent,
+          searchKeywords: routedMediaDecision?.searchKeywords || cleanTitle,
+          assistantReply:
+            routedMediaDecision?.assistantReply?.trim() ||
+            buildLocalizedMediaFallbackReply(detectedLang, "infographic", "ok"),
+          infographicLayout: routedMediaDecision?.infographicLayout || "vertical",
+        };
+      } else if (
+        deterministicIntent === "text" &&
+        !forcedMediaType &&
+        !priorMediaCtx &&
+        routedMediaDecision &&
+        routedMediaDecision.mediaType !== "none"
+      ) {
+        // Explicit text/table/script/code prompts must stay text
+        if (
+          /\b(tabel|naskah|artikel|kode|script|skrip|html|svg\s+code|mermaid|react|terjemahkan|translate)\b/i.test(
+            userContent
+          )
+        ) {
+          routedMediaDecision = { ...routedMediaDecision, mediaType: "none" };
+        }
+      }
+
       const isInfographicRequest = routedMediaDecision?.mediaType === "infographic";
-      const isVideoRequest = routedMediaDecision?.mediaType === "video";
+      const isImageRequest = !isInfographicRequest && routedMediaDecision?.mediaType === "image";
+      const isVideoRequest = !isInfographicRequest && routedMediaDecision?.mediaType === "video";
 
       // Ensure full MEDIA_TOKEN_COST quota is available when router detects a multilingual or follow-up media request
       if (
@@ -7138,7 +7193,7 @@ app.post(
               type: "media",
               mediaType: "infographic",
               svg: infoOut.svg,
-              url: infoOut.url,
+              url: infoOut.publicUrl || null,
               title: infoOut.title,
               prompt: infoOut.topic,
               layout: infoOut.layout,
@@ -7154,7 +7209,7 @@ app.post(
               text: aiResponseText,
               mediaType: "infographic",
               svg: infoOut.svg,
-              url: infoOut.url,
+              url: infoOut.publicUrl || infoOut.url,
               title: infoOut.title,
               aspectRatio: infoOut.aspectRatio,
               mediaTitle: infoOut.title,
@@ -7165,6 +7220,13 @@ app.post(
           }
         } catch (infErr: any) {
           const classified = classifyAndLogGeminiMediaError(infErr, "image", getActiveImageModelName());
+          logAxiomaFatal({
+            feature: "infographic_direct",
+            provider: "gemini",
+            model: modelUsed,
+            status: classified.httpStatus,
+            message: classified.debugReason,
+          });
           log.error("STEP3 INFOGRAPHIC generation failed", classified.debugReason);
           sendJson(classified.httpStatus, {
             success: false,
@@ -7241,8 +7303,14 @@ app.post(
             );
           }
 
-          // Auto-trigger via Gemini Function Calling (`generate_image` or `generate_video`)
+          // Auto-trigger via Gemini Function Calling (`generate_image`, `generate_infographic`, or `generate_video`)
           if (result.mediaToolCall) {
+            // Deterministic anti-misrouting guardrail: if user asked for an infographic, NEVER route to FLUX `generate_image`
+            const effectiveToolName =
+              result.mediaToolCall.name === "generate_image" &&
+              resolveRequestIntent(userContent) === "infographic"
+                ? "generate_infographic"
+                : result.mediaToolCall.name;
             const toolArgs = result.mediaToolCall.args || {};
             const toolPrompt =
               typeof toolArgs.prompt === "string" && toolArgs.prompt.trim()
@@ -7266,9 +7334,9 @@ app.post(
                 : result.text.trim() || undefined;
 
             const willRunMedia =
-              result.mediaToolCall.name === "generate_image" ||
-              result.mediaToolCall.name === "generate_infographic" ||
-              (result.mediaToolCall.name === "generate_video" &&
+              effectiveToolName === "generate_image" ||
+              effectiveToolName === "generate_infographic" ||
+              (effectiveToolName === "generate_video" &&
                 canExecuteVideoGeneration(userTier));
 
             if (willRunMedia && userTier === "user" && !isGuestMode && user.authenticated && preflightQuota) {
@@ -7286,7 +7354,7 @@ app.post(
               }
             }
 
-            if (result.mediaToolCall.name === "generate_image") {
+            if (effectiveToolName === "generate_image") {
               const ok = await executeChatImageGeneration({
                 cleanPrompt: toolPrompt,
                 aspectRatio: toolAspectRatio,
@@ -7295,7 +7363,7 @@ app.post(
                 assistantReply: toolReply,
               });
               if (!ok) return;
-            } else if (result.mediaToolCall.name === "generate_infographic") {
+            } else if (effectiveToolName === "generate_infographic") {
               const infTitle =
                 (typeof toolArgs.title === "string" && toolArgs.title.trim()) ||
                 toolTitle ||
@@ -7371,7 +7439,7 @@ app.post(
                     type: "media",
                     mediaType: "infographic",
                     svg: infoOut.svg,
-                    url: infoOut.url,
+                    url: infoOut.publicUrl || null,
                     title: infoOut.title,
                     prompt: infoOut.topic,
                     layout: infoOut.layout,
@@ -7387,7 +7455,7 @@ app.post(
                     text: aiResponseText,
                     mediaType: "infographic",
                     svg: infoOut.svg,
-                    url: infoOut.url,
+                    url: infoOut.publicUrl || infoOut.url,
                     title: infoOut.title,
                     aspectRatio: infoOut.aspectRatio,
                     mediaTitle: infoOut.title,
@@ -7402,6 +7470,13 @@ app.post(
                   "image",
                   getActiveImageModelName()
                 );
+                logAxiomaFatal({
+                  feature: "infographic_tool",
+                  provider: "gemini",
+                  model: modelUsed,
+                  status: classified.httpStatus,
+                  message: classified.debugReason,
+                });
                 log.error("STEP3 INFOGRAPHIC tool generation failed", classified.debugReason);
                 sendJson(classified.httpStatus, {
                   success: false,
@@ -7411,7 +7486,7 @@ app.post(
                 });
                 return;
               }
-            } else if (result.mediaToolCall.name === "generate_video") {
+            } else if (effectiveToolName === "generate_video") {
               const ok = await executeChatVideoGeneration({
                 cleanPrompt: toolPrompt,
                 aspectRatio: toolAspectRatio,

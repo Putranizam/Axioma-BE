@@ -35,9 +35,9 @@ export function getFastGeminiModel(): string {
 /**
  * Axioma Model Router (Executed BEFORE AI generation):
  * - Pro / Architect agents, `deep` / `critical` thinking modes, `coding` / `analysis` intents, or regional dialects ->
- *   Pro chain: `[GEMINI_PRO_MODEL || "gemini-2.5-pro", GEMINI_FLASH_MODEL || "gemini-2.5-flash", "gemini-2.5-flash-lite"]`
+ *   Pro chain: `[GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL || "gemini-3.8-flash", GEMINI_FLASH_LITE_MODEL?, ...GEMINI_FALLBACK_MODELS]`
  * - Omni / `quick` everyday tasks ->
- *   Omni chain: `[GEMINI_FLASH_MODEL || "gemini-2.5-flash", "gemini-2.5-flash-lite"]`
+ *   Omni chain: `[GEMINI_FLASH_MODEL || "gemini-3.8-flash", GEMINI_FLASH_LITE_MODEL?, ...GEMINI_FALLBACK_MODELS]`
  */
 export function selectModel(input: ModelSelectionInput): ModelSelectionResult {
   const safeLang = resolveLanguageCode(input.language);
