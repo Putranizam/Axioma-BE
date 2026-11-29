@@ -11,13 +11,24 @@ import {
   GoogleGenAI,
   type Content,
   type ContentListUnion,
+  type FunctionCall,
   type GenerateContentConfig,
   type GenerateContentResponse,
   type Part,
   type ThinkingConfig,
+  type Tool,
 } from "@google/genai";
 
-export type { Content, ContentListUnion, GenerateContentConfig, GenerateContentResponse, Part, ThinkingConfig };
+export type {
+  Content,
+  ContentListUnion,
+  FunctionCall,
+  GenerateContentConfig,
+  GenerateContentResponse,
+  Part,
+  ThinkingConfig,
+  Tool,
+};
 
 /**
  * Safely reads and trims `process.env.GEMINI_API_KEY` (stripping accidental whitespace/newlines/wrapping quotes).

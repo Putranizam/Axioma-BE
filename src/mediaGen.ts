@@ -1,10 +1,13 @@
 import { randomInt, randomUUID } from "crypto";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { Type, type FunctionDeclaration, type Tool } from "@google/genai";
 import {
-  callGeminiWithFallback,
-  generateGeminiContent,
   getGeminiApiKey,
-  getOmniModelChain,
-  resolveThinkingConfig,
+  getGoogleGenAIClient,
+  sanitizeGeminiErrorMessage,
 } from "./geminiModels";
 import { detectDirectMediaIntent } from "./utils/mediaIntentDetector";
 import {
@@ -12,130 +15,472 @@ import {
   stripVisualCommandPrefix,
 } from "./utils/strictVisualPrompt";
 
-export interface GeneratedImageResult {
-  url: string;
-  source: "cloudflare-flux" | "imagen-3" | "server-proxy";
-  seed: number;
-  mediaPrompt: string;
-  enhancedPrompt: string;
-  revisedPrompt: string;
-  originalPrompt: string;
+export const IMAGE_MODEL = (
+  process.env.GEMINI_IMAGE_MODEL || "gemini-2.5-flash-image"
+).trim();
+
+export const VIDEO_MODEL = (
+  process.env.GEMINI_VIDEO_MODEL || "veo-2.0-generate-001"
+).trim();
+
+export function getActiveGeminiImageModel(): string {
+  return (process.env.GEMINI_IMAGE_MODEL || IMAGE_MODEL || "gemini-2.5-flash-image").trim();
 }
 
-export interface GeneratedVideoResult {
-  status: "completed" | "billing_required" | "pending" | "not_found";
-  jobId: string;
-  messageId?: string;
-  videoUrl?: string;
-  operationName?: string;
-  mediaPrompt: string;
-  enhancedPrompt: string;
-  revisedPrompt: string;
-  originalPrompt: string;
-  searchKeywords?: string;
-  provider?: "veo-2" | "pexels" | "pixabay" | "wikimedia";
-  message: string;
+export function getActiveGeminiVideoModel(): string {
+  return (process.env.GEMINI_VIDEO_MODEL || VIDEO_MODEL || "veo-2.0-generate-001").trim();
 }
 
-export interface VideoAsyncJobRecord {
-  jobId: string;
-  messageId: string;
-  chatId?: string;
-  userId?: string;
-  operationName: string;
-  mediaPrompt: string;
-  searchKeywords: string;
-  status: "pending" | "completed" | "failed";
-  videoUrl?: string;
-  createdAt: number;
-  updatedAt: number;
+export function getSupabaseMediaBucket(): string {
+  return (process.env.SUPABASE_MEDIA_BUCKET || "axioma-media").trim();
 }
 
-const MAX_VIDEO_JOBS = 1_000;
-const VIDEO_JOB_TTL_MS = 60 * 60 * 1000; // 1 hour
-const videoJobsById = new Map<string, VideoAsyncJobRecord>();
+export type ImageAspectRatio = "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
+export type VideoAspectRatio = "16:9" | "9:16";
 
-function saveVideoJob(record: VideoAsyncJobRecord): void {
-  const now = Date.now();
-  for (const [id, job] of videoJobsById.entries()) {
-    if (now - job.updatedAt > VIDEO_JOB_TTL_MS) {
-      videoJobsById.delete(id);
-    }
+const VALID_IMAGE_RATIOS = new Set<string>(["1:1", "16:9", "9:16", "4:3", "3:4"]);
+const VALID_VIDEO_RATIOS = new Set<string>(["16:9", "9:16"]);
+
+export function normalizeImageAspectRatio(
+  rawRatio?: string,
+  promptHint?: string
+): ImageAspectRatio {
+  const cleaned = (rawRatio || "").trim();
+  if (VALID_IMAGE_RATIOS.has(cleaned)) {
+    return cleaned as ImageAspectRatio;
   }
-  if (videoJobsById.has(record.jobId)) {
-    videoJobsById.delete(record.jobId);
-  } else if (videoJobsById.size >= MAX_VIDEO_JOBS) {
-    const oldestKey = videoJobsById.keys().next().value;
-    if (oldestKey !== undefined) {
-      videoJobsById.delete(oldestKey);
-    }
+  const lower = `${cleaned} ${promptHint || ""}`.toLowerCase();
+  if (/\b(16\s*:\s*9|widescreen|landscape|horizontal|desktop\s+wallpaper|youtube\s+thumbnail)\b/.test(lower)) {
+    return "16:9";
   }
-  videoJobsById.set(record.jobId, record);
+  if (/\b(9\s*:\s*16|portrait|vertical|story|reels|tiktok|phone\s+wallpaper)\b/.test(lower)) {
+    return "9:16";
+  }
+  if (/\b4\s*:\s*3\b/.test(lower)) {
+    return "4:3";
+  }
+  if (/\b3\s*:\s*4\b/.test(lower)) {
+    return "3:4";
+  }
+  return "1:1";
+}
+
+export function normalizeVideoAspectRatio(
+  rawRatio?: string,
+  promptHint?: string
+): VideoAspectRatio {
+  const cleaned = (rawRatio || "").trim();
+  if (VALID_VIDEO_RATIOS.has(cleaned)) {
+    return cleaned as VideoAspectRatio;
+  }
+  const lower = `${cleaned} ${promptHint || ""}`.toLowerCase();
+  if (/\b(9\s*:\s*16|portrait|vertical|story|reels|tiktok|shorts)\b/.test(lower)) {
+    return "9:16";
+  }
+  return "16:9";
 }
 
 /**
- * Polls an asynchronous video generation job strictly bound to `jobId` (and `userId` when authenticated)
- * so concurrent video generations never swap or leak results across messages.
+ * Official Gemini Function Calling tool declarations (`generate_image` & `generate_video`)
+ * so normal chat auto-triggers route directly into `generateImageWithGemini` and `generateVideoWithGemini`.
  */
-export async function pollVideoJobById(
-  jobId: string,
-  requesterUserId?: string
-): Promise<VideoAsyncJobRecord | null> {
-  const cleanJobId = (jobId || "").trim();
-  if (!cleanJobId) return null;
-  const record = videoJobsById.get(cleanJobId);
-  if (!record) return null;
+export const GENERATE_IMAGE_DECLARATION: FunctionDeclaration = {
+  name: "generate_image",
+  description:
+    "Generate a high-quality visual image, illustration, photo, poster, or logo using Axioma's native visual engine. ONLY call this tool when the user explicitly wants to create/edit an image AND has specified a concrete visual subject or scene. NEVER call this tool if the user has not mentioned a concrete subject (ask a clarifying question in text instead).",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      prompt: {
+        type: Type.STRING,
+        description:
+          "Detailed single-line English visual scene description preserving all user details (subjects, colors, style, lighting, cultural nuances, and any exact requested text inside double quotes).",
+      },
+      aspectRatio: {
+        type: Type.STRING,
+        description: 'Aspect ratio of the image: "1:1", "16:9", "9:16", "4:3", or "3:4". Defaults to "1:1".',
+      },
+      mediaTitle: {
+        type: Type.STRING,
+        description:
+          "Concise 2 to 5 word descriptive title in the user's exact language summarizing the visual subject.",
+      },
+      assistantReply: {
+        type: Type.STRING,
+        description:
+          "Short 1-sentence natural introduction in the user's exact language and tone.",
+      },
+    },
+    required: ["prompt"],
+  },
+};
 
-  if (record.userId && requesterUserId && record.userId !== requesterUserId) {
-    return null;
+export const GENERATE_VIDEO_DECLARATION: FunctionDeclaration = {
+  name: "generate_video",
+  description:
+    "Generate a short cinematic MP4 video clip using Axioma's native video engine. ONLY call this tool when the user explicitly asks to create, render, or animate a video/clip AND has specified a concrete visual scene or subject. NEVER call this tool if no subject is specified (ask a clarifying question in text instead).",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      prompt: {
+        type: Type.STRING,
+        description:
+          "Detailed single-line English cinematic video prompt describing the subject, environment, smooth motion, lighting, and camera movement.",
+      },
+      aspectRatio: {
+        type: Type.STRING,
+        description: 'Aspect ratio of the video: "16:9" (landscape) or "9:16" (vertical). Defaults to "16:9".',
+      },
+      mediaTitle: {
+        type: Type.STRING,
+        description:
+          "Concise 2 to 5 word descriptive title in the user's exact language summarizing the video scene.",
+      },
+      assistantReply: {
+        type: Type.STRING,
+        description:
+          "Short 1-sentence natural introduction in the user's exact language and tone.",
+      },
+    },
+    required: ["prompt"],
+  },
+};
+
+export const GEMINI_MEDIA_TOOLS: Tool[] = [
+  {
+    functionDeclarations: [GENERATE_IMAGE_DECLARATION, GENERATE_VIDEO_DECLARATION],
+  },
+];
+
+// ============================================================================
+// Structured Billing / Quota / Media Error Handling
+// ============================================================================
+
+export type GeminiMediaErrorCode =
+  | "media_billing_or_quota"
+  | "media_safety_blocked"
+  | "media_timeout"
+  | "media_aborted"
+  | "media_gen_failed";
+
+export class GeminiMediaError extends Error {
+  readonly code: GeminiMediaErrorCode;
+  readonly httpStatus: number;
+  readonly mediaType: "image" | "video";
+  readonly userMessage: string;
+  readonly debugReason: string;
+
+  constructor(params: {
+    code: GeminiMediaErrorCode;
+    httpStatus: number;
+    mediaType: "image" | "video";
+    userMessage: string;
+    debugReason: string;
+  }) {
+    super(params.userMessage);
+    this.name = "GeminiMediaError";
+    this.code = params.code;
+    this.httpStatus = params.httpStatus;
+    this.mediaType = params.mediaType;
+    this.userMessage = params.userMessage;
+    this.debugReason = sanitizeGeminiErrorMessage(params.debugReason);
+  }
+}
+
+export function classifyAndLogGeminiMediaError(
+  err: any,
+  mediaType: "image" | "video",
+  modelName: string
+): GeminiMediaError {
+  if (err instanceof GeminiMediaError) {
+    return err;
   }
 
-  if (record.status === "completed" || record.status === "failed") {
-    return record;
+  const rawStatus = err?.status ?? err?.statusCode;
+  const status = typeof rawStatus === "number" ? rawStatus : undefined;
+  const sanitizedMsg = sanitizeGeminiErrorMessage(err?.message || String(err || "Unknown error"));
+  const detailsStr = err?.errorDetails ? sanitizeGeminiErrorMessage(JSON.stringify(err.errorDetails)) : undefined;
+
+  console.error("[GeminiMediaError]", {
+    mediaType,
+    model: modelName,
+    status,
+    message: sanitizedMsg,
+    ...(detailsStr ? { details: detailsStr } : {}),
+  });
+
+  const combinedLower = `${sanitizedMsg} ${detailsStr || ""}`.toLowerCase();
+  const labelId = mediaType === "video" ? "video" : "gambar";
+
+  if (
+    combinedLower.includes("aborted") ||
+    combinedLower.includes("permintaan dibatalkan") ||
+    err?.name === "AbortError"
+  ) {
+    return new GeminiMediaError({
+      code: "media_aborted",
+      httpStatus: 499,
+      mediaType,
+      userMessage: `Pembuatan ${labelId} dibatalkan.`,
+      debugReason: sanitizedMsg,
+    });
   }
 
-  const geminiApiKey = getGeminiApiKey();
-  if (!geminiApiKey || !record.operationName) {
-    return record;
+  if (combinedLower.includes("timeout") || status === 504) {
+    return new GeminiMediaError({
+      code: "media_timeout",
+      httpStatus: 504,
+      mediaType,
+      userMessage: `Pembuatan ${labelId} melewati batas waktu tunggu maksimal. Silakan coba lagi dengan deskripsi yang lebih ringkas.`,
+      debugReason: sanitizedMsg,
+    });
+  }
+
+  if (
+    combinedLower.includes("safety") ||
+    combinedLower.includes("rai") ||
+    combinedLower.includes("blocked") ||
+    combinedLower.includes("prohibited") ||
+    combinedLower.includes("policy")
+  ) {
+    return new GeminiMediaError({
+      code: "media_safety_blocked",
+      httpStatus: 400,
+      mediaType,
+      userMessage: `Permintaan ${labelId} tidak dapat diproses karena kebijakan keamanan konten. Coba gunakan deskripsi objek lain.`,
+      debugReason: sanitizedMsg,
+    });
+  }
+
+  const isBillingOrQuotaOrTier =
+    status === 429 ||
+    status === 403 ||
+    status === 402 ||
+    combinedLower.includes("quota") ||
+    combinedLower.includes("billing") ||
+    combinedLower.includes("billed") ||
+    combinedLower.includes("resource_exhausted") ||
+    combinedLower.includes("rate limit") ||
+    combinedLower.includes("limit: 0") ||
+    combinedLower.includes("permission_denied") ||
+    combinedLower.includes("paid") ||
+    combinedLower.includes("plan and billing") ||
+    combinedLower.includes("only supported by the gemini enterprise") ||
+    combinedLower.includes("is not found for api version") ||
+    combinedLower.includes("is not supported for predictlongrunning") ||
+    combinedLower.includes("not available") ||
+    combinedLower.includes("allowlist") ||
+    (status === 400 &&
+      (combinedLower.includes("billed") ||
+        combinedLower.includes("paid") ||
+        combinedLower.includes("tier") ||
+        combinedLower.includes("not enabled")));
+
+  if (isBillingOrQuotaOrTier || status === 404) {
+    return new GeminiMediaError({
+      code: "media_billing_or_quota",
+      httpStatus: status === 429 ? 429 : 403,
+      mediaType,
+      userMessage: `Layanan pembuatan ${labelId} memerlukan aktivasi billing atau kuota API sudah mencapai batas.`,
+      debugReason: sanitizedMsg,
+    });
+  }
+
+  return new GeminiMediaError({
+    code: "media_gen_failed",
+    httpStatus: status && status >= 400 && status < 600 ? status : 502,
+    mediaType,
+    userMessage:
+      status === 400
+        ? `Permintaan pembuatan ${labelId} tidak didukung oleh konfigurasi model "${modelName}" saat ini.`
+        : `Gagal membuat ${labelId} melalui layanan Gemini saat ini. Silakan coba lagi beberapa saat.`,
+    debugReason: sanitizedMsg,
+  });
+}
+
+// ============================================================================
+// Supabase Storage Media Upload + Safe Local Video Proxy Store
+// ============================================================================
+
+let mediaSupabaseClient: SupabaseClient | null = null;
+let verifiedBuckets = new Map<string, { exists: boolean; isPublic: boolean }>();
+
+export function bindMediaSupabaseClient(client: SupabaseClient): void {
+  mediaSupabaseClient = client;
+  verifiedBuckets.clear();
+}
+
+async function ensureSupabaseMediaBucket(
+  client: SupabaseClient,
+  bucketName: string
+): Promise<{ ok: boolean; isPublic: boolean }> {
+  const cached = verifiedBuckets.get(bucketName);
+  if (cached?.exists) {
+    return { ok: true, isPublic: cached.isPublic };
   }
 
   try {
-    const cleanOp = record.operationName.replace(/^\/+/, "");
-    const statusUrl = `https://generativelanguage.googleapis.com/v1beta/${cleanOp}`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8_000);
-    const res = await fetch(statusUrl, {
-      headers: {
-        "x-goog-api-key": geminiApiKey,
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    if (res.ok) {
-      const data = (await res.json()) as any;
-      if (data?.done) {
-        const uri =
-          data?.response?.generateVideoResponse?.generatedSamples?.[0]?.video?.uri ||
-          data?.response?.videos?.[0]?.uri;
-        if (typeof uri === "string" && uri.startsWith("http")) {
-          record.status = "completed";
-          record.videoUrl = uri;
-          record.updatedAt = Date.now();
-          saveVideoJob(record);
-        } else if (data?.error) {
-          record.status = "failed";
-          record.updatedAt = Date.now();
-          saveVideoJob(record);
-        }
-      }
+    const { data: bucketInfo, error: getErr } = await client.storage.getBucket(bucketName);
+    if (!getErr && bucketInfo) {
+      const isPublic = Boolean(bucketInfo.public);
+      verifiedBuckets.set(bucketName, { exists: true, isPublic });
+      return { ok: true, isPublic };
     }
-  } catch {
-    // Keep pending state for next poll
+
+    // Attempt one-time automatic bucket creation via service_role key
+    const { error: createErr } = await client.storage.createBucket(bucketName, {
+      public: true,
+    });
+    if (!createErr) {
+      verifiedBuckets.set(bucketName, { exists: true, isPublic: true });
+      return { ok: true, isPublic: true };
+    }
+
+    console.warn(
+      `[GeminiMediaStorage] Bucket "${bucketName}" unavailable (${createErr.message}); using safe fallback.`
+    );
+    return { ok: false, isPublic: false };
+  } catch (err: any) {
+    console.warn(
+      `[GeminiMediaStorage] Failed checking bucket "${bucketName}": ${err?.message || err}`
+    );
+    return { ok: false, isPublic: false };
+  }
+}
+
+async function uploadBufferToSupabaseMedia(params: {
+  buffer: Buffer;
+  storagePath: string;
+  contentType: string;
+}): Promise<string | null> {
+  if (!mediaSupabaseClient) {
+    console.warn("[GeminiMediaStorage] Supabase client not bound; skipping storage upload.");
+    return null;
   }
 
-  return record;
+  const bucket = getSupabaseMediaBucket();
+  const bucketStatus = await ensureSupabaseMediaBucket(mediaSupabaseClient, bucket);
+  if (!bucketStatus.ok) {
+    return null;
+  }
+
+  try {
+    const { error: uploadErr } = await mediaSupabaseClient.storage
+      .from(bucket)
+      .upload(params.storagePath, params.buffer, {
+        contentType: params.contentType,
+        upsert: true,
+        cacheControl: "3600",
+      });
+
+    if (uploadErr) {
+      console.warn(
+        `[GeminiMediaStorage] Upload to "${bucket}/${params.storagePath}" failed: ${uploadErr.message}`
+      );
+      return null;
+    }
+
+    if (bucketStatus.isPublic) {
+      const { data } = mediaSupabaseClient.storage.from(bucket).getPublicUrl(params.storagePath);
+      if (data?.publicUrl) {
+        return data.publicUrl;
+      }
+    }
+
+    const { data: signedData, error: signedErr } = await mediaSupabaseClient.storage
+      .from(bucket)
+      .createSignedUrl(params.storagePath, 7 * 24 * 3600);
+
+    if (signedErr || !signedData?.signedUrl) {
+      console.warn(
+        `[GeminiMediaStorage] Failed creating signed URL for "${params.storagePath}": ${
+          signedErr?.message || "no signedUrl"
+        }`
+      );
+      return null;
+    }
+
+    return signedData.signedUrl;
+  } catch (err: any) {
+    console.warn(
+      `[GeminiMediaStorage] Unexpected storage exception for "${params.storagePath}": ${
+        err?.message || err
+      }`
+    );
+    return null;
+  }
 }
+
+// Temporary local disk/memory store for MP4 video proxy `/api/media/video/:id` when Supabase bucket upload fails
+interface TempProxyVideoEntry {
+  id: string;
+  filePath: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+const MAX_TEMP_VIDEOS = 20;
+const TEMP_VIDEO_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const tempVideoProxyMap = new Map<string, TempProxyVideoEntry>();
+const TEMP_VIDEO_DIR = path.join(os.tmpdir(), "axioma-gemini-videos");
+
+function cleanupExpiredTempVideos(): void {
+  const now = Date.now();
+  for (const [id, entry] of tempVideoProxyMap.entries()) {
+    if (now - entry.createdAt > TEMP_VIDEO_TTL_MS) {
+      tempVideoProxyMap.delete(id);
+      fs.promises.unlink(entry.filePath).catch(() => {});
+    }
+  }
+  while (tempVideoProxyMap.size >= MAX_TEMP_VIDEOS) {
+    const oldestKey = tempVideoProxyMap.keys().next().value;
+    if (!oldestKey) break;
+    const oldEntry = tempVideoProxyMap.get(oldestKey);
+    tempVideoProxyMap.delete(oldestKey);
+    if (oldEntry) {
+      fs.promises.unlink(oldEntry.filePath).catch(() => {});
+    }
+  }
+}
+
+async function storeTempVideoForProxy(buffer: Buffer, mimeType = "video/mp4"): Promise<string> {
+  cleanupExpiredTempVideos();
+  await fs.promises.mkdir(TEMP_VIDEO_DIR, { recursive: true });
+  const id = `${Date.now()}-${randomUUID()}`;
+  const filePath = path.join(TEMP_VIDEO_DIR, `${id}.mp4`);
+  await fs.promises.writeFile(filePath, buffer);
+  tempVideoProxyMap.set(id, {
+    id,
+    filePath,
+    mimeType,
+    sizeBytes: buffer.byteLength,
+    createdAt: Date.now(),
+  });
+  const backendBase = (process.env.BACKEND_PUBLIC_URL || "").trim().replace(/\/+$/, "");
+  return backendBase ? `${backendBase}/api/media/video/${id}` : `/api/media/video/${id}`;
+}
+
+export function getTempProxyVideoEntry(id: string): TempProxyVideoEntry | null {
+  const cleanId = (id || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
+  if (!cleanId) return null;
+  const entry = tempVideoProxyMap.get(cleanId);
+  if (!entry) return null;
+  if (Date.now() - entry.createdAt > TEMP_VIDEO_TTL_MS) {
+    tempVideoProxyMap.delete(cleanId);
+    fs.promises.unlink(entry.filePath).catch(() => {});
+    return null;
+  }
+  if (!fs.existsSync(entry.filePath)) {
+    tempVideoProxyMap.delete(cleanId);
+    return null;
+  }
+  return entry;
+}
+
+// ============================================================================
+// Prompt Normalization Helpers
+// ============================================================================
 
 export function detectImageGenerationIntent(prompt: string, hasAttachment = false): boolean {
   return detectDirectMediaIntent(prompt, hasAttachment)?.type === "image";
@@ -159,10 +504,6 @@ export async function enhancePrompt(
   return buildStrictVisualPrompt(rawPrompt, mediaType);
 }
 
-/**
- * Normalizes a clean `mediaPrompt` before dispatching to image/video providers:
- * - Removes control characters & line breaks while preserving UTF-8 scripts and `"quoted text"`.
- */
 export function sanitizeCleanMediaPrompt(rawMediaPrompt: string): string {
   return (rawMediaPrompt || "")
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
@@ -170,289 +511,580 @@ export function sanitizeCleanMediaPrompt(rawMediaPrompt: string): string {
     .trim();
 }
 
-const STOP_WORDS = new Set([
-  "a", "an", "the", "in", "on", "at", "of", "to", "for", "with", "and", "or", "by", "from",
-  "is", "are", "was", "were", "be", "been", "being", "as", "into", "over", "under", "through",
-  "cinematic", "shot", "shots", "camera", "close", "up", "medium", "wide", "slow", "pan",
-  "dolly", "tracking", "smooth", "lighting", "warm", "natural", "photorealistic", "detailed",
-  "high", "quality", "4k", "8k", "scene", "characters", "character", "video", "visual",
-  "prompt", "frame", "angle", "motion", "lens", "style", "mood", "atmosphere", "background",
-  "wearing", "neat", "clean", "modern", "looking", "while", "around", "near", "their", "his",
-  "her", "featuring", "exact", "text",
-]);
+// ============================================================================
+// 1. Native Gemini Image Generation (`generateImageWithGemini`)
+// ============================================================================
 
-export function extractFallbackKeywords(text: string): string[] {
-  const withoutQuotes = (text || "").replace(/"[^"]*"/g, " ");
-  const words = withoutQuotes
-    .toLowerCase()
-    .replace(/[^a-z\s]/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length >= 3 && !STOP_WORDS.has(w));
-  const unique: string[] = [];
-  for (const w of words) {
-    if (!unique.includes(w)) {
-      unique.push(w);
-    }
-    if (unique.length >= 4) break;
-  }
-  return unique;
+export interface NativeGeminiImageOutput {
+  url: string;
+  mimeType: string;
+  base64: string;
+  buffer: Buffer;
+  modelUsed: string;
+  aspectRatio: ImageAspectRatio;
+  storage: "supabase" | "data-url";
 }
 
-export async function extractVideoSearchKeywords(promptText: string): Promise<string[]> {
-  const cleanInput = sanitizeCleanMediaPrompt(promptText);
-  if (!cleanInput) return ["nature", "landscape"];
-
-  if (getGeminiApiKey()) {
-    try {
-      const { result } = await callGeminiWithFallback(
-        async (modelName, signal) => {
-          const kwPrompt = [
-            "Extract 2 to 4 concrete English visual search keywords (nouns/actions only) to search a stock video library for this scene.",
-            "RULES:",
-            "- Output ONLY 2 to 4 lowercase English words separated by single spaces (e.g. `barista pouring coffee cafe`).",
-            "- NO punctuation, NO quotes, NO non-English words, NO camera words (like cinematic/closeup/4k).",
-            "",
-            `SCENE: ${cleanInput.slice(0, 600)}`,
-          ].join("\n");
-          const thinkingConfig = resolveThinkingConfig(modelName, { thinkingMode: "quick" });
-          const resp = await generateGeminiContent({
-            model: modelName,
-            contents: kwPrompt,
-            config: {
-              temperature: 0.1,
-              maxOutputTokens: 32,
-              abortSignal: signal,
-              ...(thinkingConfig ? { thinkingConfig } : {}),
-            },
-          });
-          return (resp.text || "").trim();
-        },
-        {
-          customChain: getOmniModelChain(),
-          purpose: "video-stock-keyword-extraction",
-          timeoutMs: 6_000,
-        }
-      );
-
-      const tokens = (result || "")
-        .toLowerCase()
-        .replace(/[^a-z\s]/g, " ")
-        .split(/\s+/)
-        .filter((w) => w.length >= 2 && !STOP_WORDS.has(w))
-        .slice(0, 4);
-
-      if (tokens.length >= 2) {
-        return tokens;
-      }
-    } catch (err: any) {
-      console.warn(
-        "[mediaGen] Keyword extraction via Gemini failed, using local extractor:",
-        err?.message || err
-      );
-    }
+/**
+ * Generates an image 100% natively via `@google/genai` (`IMAGE_MODEL`):
+ * - Branch A (`imagen*`): `ai.models.generateImages({ model, prompt, config: { numberOfImages: 1, aspectRatio, outputMimeType: "image/jpeg" } })`
+ *   (with `v1beta` `:predict` fallback if SDK v3.6.1 gates `generateImages` on `vertexai: false`).
+ * - Branch B (`gemini*`): `ai.models.generateContent({ model, contents: prompt, config: { responseModalities: ["IMAGE", "TEXT"], imageConfig: { aspectRatio } } })`
+ *   (auto-retries without `imageConfig` if rejected with 400).
+ * - Uploads buffer to Supabase Storage (`images/<timestamp>-<uuid>.jpg`) and falls back to `data:${mimeType};base64,${base64}` if storage is unavailable.
+ */
+export async function generateImageWithGemini(
+  prompt: string,
+  aspectRatio?: string,
+  options?: { signal?: AbortSignal }
+): Promise<NativeGeminiImageOutput> {
+  const cleanPrompt = sanitizeCleanMediaPrompt(prompt);
+  if (!cleanPrompt) {
+    throw new GeminiMediaError({
+      code: "media_gen_failed",
+      httpStatus: 400,
+      mediaType: "image",
+      userMessage: "Deskripsi objek gambar tidak boleh kosong.",
+      debugReason: "Empty image prompt",
+    });
   }
 
-  const fallback = extractFallbackKeywords(cleanInput);
-  return fallback.length > 0 ? fallback : ["scenic", "landscape"];
+  const activeModel = getActiveGeminiImageModel();
+  const normalizedModelLower = activeModel.replace(/^models\//i, "").toLowerCase();
+  const resolvedRatio = normalizeImageAspectRatio(aspectRatio, cleanPrompt);
+  const apiKey = getGeminiApiKey();
+
+  try {
+    const ai = getGoogleGenAIClient();
+    let rawBase64 = "";
+    let mimeType = "image/jpeg";
+
+    if (normalizedModelLower.startsWith("imagen")) {
+      // Path A: Imagen (`ai.models.generateImages`)
+      try {
+        const response = await ai.models.generateImages({
+          model: activeModel,
+          prompt: cleanPrompt,
+          config: {
+            numberOfImages: 1,
+            aspectRatio: resolvedRatio,
+            outputMimeType: "image/jpeg",
+            ...(options?.signal ? { abortSignal: options.signal } : {}),
+          },
+        });
+        rawBase64 = String(response.generatedImages?.[0]?.image?.imageBytes || "").trim();
+        mimeType = response.generatedImages?.[0]?.image?.mimeType || "image/jpeg";
+      } catch (sdkErr: any) {
+        const sdkMsg = String(sdkErr?.message || "");
+        if (sdkMsg.includes("only supported by the Gemini Enterprise Agent Platform") && apiKey) {
+          // Direct official Gemini API v1beta `:predict` call for AI Studio keys in SDK v3.6+
+          const modelIdClean = activeModel.replace(/^models\//i, "");
+          const predictRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+              modelIdClean
+            )}:predict`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "x-goog-api-key": apiKey,
+              },
+              body: JSON.stringify({
+                instances: [{ prompt: cleanPrompt }],
+                parameters: {
+                  sampleCount: 1,
+                  aspectRatio: resolvedRatio,
+                  outputMimeType: "image/jpeg",
+                },
+              }),
+              signal: options?.signal,
+            }
+          );
+          if (!predictRes.ok) {
+            const errBody = await predictRes.text().catch(() => "");
+            const httpErr: any = new Error(
+              errBody || `Imagen predict HTTP ${predictRes.status}`
+            );
+            httpErr.status = predictRes.status;
+            throw httpErr;
+          }
+          const predictJson = (await predictRes.json()) as any;
+          rawBase64 = String(
+            predictJson?.predictions?.[0]?.bytesBase64Encoded ||
+              predictJson?.generatedImages?.[0]?.image?.imageBytes ||
+              ""
+          ).trim();
+          mimeType = predictJson?.predictions?.[0]?.mimeType || "image/jpeg";
+        } else {
+          throw sdkErr;
+        }
+      }
+    } else {
+      // Path B: Gemini Multimodal Image Generation (`ai.models.generateContent`)
+      let response;
+      try {
+        response = await ai.models.generateContent({
+          model: activeModel,
+          contents: cleanPrompt,
+          config: {
+            responseModalities: ["IMAGE", "TEXT"],
+            imageConfig: {
+              aspectRatio: resolvedRatio,
+            },
+            ...(options?.signal ? { abortSignal: options.signal } : {}),
+          },
+        });
+      } catch (firstErr: any) {
+        const status = firstErr?.status ?? firstErr?.statusCode;
+        const msgLower = String(firstErr?.message || firstErr || "").toLowerCase();
+        const isImageConfigRejected =
+          status === 400 &&
+          (msgLower.includes("imageconfig") ||
+            msgLower.includes("image_config") ||
+            msgLower.includes("aspectratio") ||
+            msgLower.includes("aspect_ratio") ||
+            msgLower.includes("invalid argument") ||
+            msgLower.includes("unknown name"));
+
+        if (isImageConfigRejected) {
+          console.warn(
+            `[GeminiImage] Model "${activeModel}" rejected imageConfig (400); retrying without imageConfig...`
+          );
+          response = await ai.models.generateContent({
+            model: activeModel,
+            contents: cleanPrompt,
+            config: {
+              responseModalities: ["IMAGE", "TEXT"],
+              ...(options?.signal ? { abortSignal: options.signal } : {}),
+            },
+          });
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const parts = response?.candidates?.[0]?.content?.parts || [];
+      const inlinePart = parts.find((p: any) => Boolean(p?.inlineData?.data));
+      rawBase64 = String(inlinePart?.inlineData?.data || "").trim();
+      mimeType = String(inlinePart?.inlineData?.mimeType || "image/jpeg").trim() || "image/jpeg";
+
+      if (!rawBase64) {
+        const finishReason = response?.candidates?.[0]?.finishReason;
+        if (finishReason && String(finishReason).toUpperCase().includes("SAFETY")) {
+          const safetyErr: any = new Error(`Blocked by safety policy (${finishReason})`);
+          safetyErr.status = 400;
+          throw safetyErr;
+        }
+      }
+    }
+
+    const cleanBase64 = rawBase64.includes(",") ? rawBase64.split(",")[1] || "" : rawBase64;
+    if (!cleanBase64 || cleanBase64.length < 64) {
+      throw new Error(`Model "${activeModel}" returned empty image bytes.`);
+    }
+
+    const imageBuffer = Buffer.from(cleanBase64, "base64");
+    const storagePath = `images/${Date.now()}-${randomUUID()}.jpg`;
+    const uploadedUrl = await uploadBufferToSupabaseMedia({
+      buffer: imageBuffer,
+      storagePath,
+      contentType: mimeType,
+    });
+
+    if (uploadedUrl) {
+      return {
+        url: uploadedUrl,
+        mimeType,
+        base64: cleanBase64,
+        buffer: imageBuffer,
+        modelUsed: activeModel,
+        aspectRatio: resolvedRatio,
+        storage: "supabase",
+      };
+    }
+
+    console.warn(
+      `[GeminiMediaStorage] Falling back to inline base64 data URL for generated image (${imageBuffer.byteLength} bytes).`
+    );
+    return {
+      url: `data:${mimeType};base64,${cleanBase64}`,
+      mimeType,
+      base64: cleanBase64,
+      buffer: imageBuffer,
+      modelUsed: activeModel,
+      aspectRatio: resolvedRatio,
+      storage: "data-url",
+    };
+  } catch (err: any) {
+    throw classifyAndLogGeminiMediaError(err, "image", activeModel);
+  }
+}
+
+// ============================================================================
+// 2. Native Gemini Video Generation / Veo (`generateVideoWithGemini`)
+// ============================================================================
+
+export interface VideoProgressUpdate {
+  elapsedMs: number;
+  pollCount: number;
+  percent: number;
+  message: string;
+}
+
+export interface NativeGeminiVideoOutput {
+  url: string;
+  mimeType: string;
+  modelUsed: string;
+  aspectRatio: VideoAspectRatio;
+  storage: "supabase" | "backend-proxy";
+}
+
+const VIDEO_POLL_INTERVAL_MS = 7_000; // 7 seconds (within 6–8s window)
+const VIDEO_MAX_TIMEOUT_MS = 180_000; // Max 3 minutes safe timeout
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      return reject(new Error("Permintaan dibatalkan sebelum video selesai."));
+    }
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      timer = null;
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      reject(new Error("Permintaan dibatalkan sebelum video selesai."));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Generates a video 100% natively via `@google/genai` Veo (`VIDEO_MODEL`):
+ * 1. Starts job via `ai.models.generateVideos({ model: VIDEO_MODEL, prompt, config: { aspectRatio, numberOfVideos: 1 } })`
+ * 2. Polls `ai.operations.getVideosOperation({ operation })` every 7s up to 3 minutes, calling `onProgress` on every tick
+ * 3. Reads `operation.response?.generatedVideos?.[0]?.video?.uri`
+ * 4. Downloads MP4 server-side with `headers: { "x-goog-api-key": apiKey }` (NEVER exposing Google URI or API key to frontend)
+ * 5. Uploads MP4 to Supabase Storage (`videos/<timestamp>-<uuid>.mp4`), falling back to `/api/media/video/:id` proxy if storage fails.
+ */
+export async function generateVideoWithGemini(
+  prompt: string,
+  aspectRatio?: string,
+  onProgress?: (update: VideoProgressUpdate) => void | Promise<void>,
+  options?: { signal?: AbortSignal }
+): Promise<NativeGeminiVideoOutput> {
+  const cleanPrompt = sanitizeCleanMediaPrompt(prompt);
+  if (!cleanPrompt) {
+    throw new GeminiMediaError({
+      code: "media_gen_failed",
+      httpStatus: 400,
+      mediaType: "video",
+      userMessage: "Deskripsi adegan video tidak boleh kosong.",
+      debugReason: "Empty video prompt",
+    });
+  }
+
+  const activeVideoModel = getActiveGeminiVideoModel();
+  const resolvedRatio = normalizeVideoAspectRatio(aspectRatio, cleanPrompt);
+  const apiKey = getGeminiApiKey();
+  const signal = options?.signal;
+  const startedAt = Date.now();
+  let downloadTimeoutId: ReturnType<typeof setTimeout> | null = null;
+
+  try {
+    if (!apiKey) {
+      throw new Error("Missing GEMINI_API_KEY environment variable.");
+    }
+
+    const ai = getGoogleGenAIClient();
+    let useRestOperationPolling = false;
+    let restOperationName = "";
+    let operation: any = null;
+
+    await onProgress?.({
+      elapsedMs: 0,
+      pollCount: 0,
+      percent: 8,
+      message: "Memulai perenderan video...",
+    });
+
+    try {
+      operation = await ai.models.generateVideos({
+        model: activeVideoModel,
+        prompt: cleanPrompt,
+        config: {
+          aspectRatio: resolvedRatio,
+          numberOfVideos: 1,
+          ...(signal ? { abortSignal: signal } : {}),
+        },
+      });
+    } catch (sdkVideoErr: any) {
+      const sdkMsg = String(sdkVideoErr?.message || "");
+      if (sdkMsg.includes("only supported by the Gemini Enterprise Agent Platform")) {
+        // Fallback to official Gemini API v1beta `:predictLongRunning` for AI Studio keys in SDK v3.6+
+        const modelIdClean = activeVideoModel.replace(/^models\//i, "");
+        const startRes = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+            modelIdClean
+          )}:predictLongRunning`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "x-goog-api-key": apiKey,
+            },
+            body: JSON.stringify({
+              instances: [{ prompt: cleanPrompt }],
+              parameters: {
+                aspectRatio: resolvedRatio,
+                sampleCount: 1,
+              },
+            }),
+            signal,
+          }
+        );
+
+        if (!startRes.ok) {
+          const errText = await startRes.text().catch(() => "");
+          const httpErr: any = new Error(
+            errText || `Veo predictLongRunning HTTP ${startRes.status}`
+          );
+          httpErr.status = startRes.status;
+          throw httpErr;
+        }
+
+        const opData = (await startRes.json()) as any;
+        if (opData?.done) {
+          operation = opData;
+        } else if (typeof opData?.name === "string" && opData.name.trim()) {
+          useRestOperationPolling = true;
+          restOperationName = opData.name.trim().replace(/^\/+/, "");
+          operation = opData;
+        } else {
+          throw new Error("Veo operation did not return a valid operation name.");
+        }
+      } else {
+        throw sdkVideoErr;
+      }
+    }
+
+    let pollCount = 0;
+    while (!operation?.done) {
+      if (signal?.aborted) {
+        throw new Error("Permintaan dibatalkan sebelum video selesai.");
+      }
+
+      const elapsedBeforeSleep = Date.now() - startedAt;
+      if (elapsedBeforeSleep >= VIDEO_MAX_TIMEOUT_MS) {
+        const timeoutErr: any = new Error(
+          `Veo video polling timed out after ${Math.round(elapsedBeforeSleep / 1000)}s`
+        );
+        timeoutErr.status = 504;
+        throw timeoutErr;
+      }
+
+      await sleepWithAbort(VIDEO_POLL_INTERVAL_MS, signal);
+      pollCount += 1;
+
+      if (useRestOperationPolling) {
+        const pollRes = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/${restOperationName}`,
+          {
+            headers: {
+              "x-goog-api-key": apiKey,
+            },
+            signal,
+          }
+        );
+        if (!pollRes.ok) {
+          const pollErrText = await pollRes.text().catch(() => "");
+          const pollHttpErr: any = new Error(
+            pollErrText || `Veo poll HTTP ${pollRes.status}`
+          );
+          pollHttpErr.status = pollRes.status;
+          throw pollHttpErr;
+        }
+        operation = await pollRes.json();
+      } else {
+        operation = await ai.operations.getVideosOperation({
+          operation,
+          config: signal ? { abortSignal: signal } : undefined,
+        });
+      }
+
+      const elapsedMs = Date.now() - startedAt;
+      // Smooth asymptotic progress curve (12% -> 90%) while polling
+      const computedPercent = Math.min(
+        90,
+        Math.max(12, Math.round(12 + 78 * (1 - Math.exp(-elapsedMs / 45_000))))
+      );
+
+      await onProgress?.({
+        elapsedMs,
+        pollCount,
+        percent: computedPercent,
+        message: `Merender adegan video (${computedPercent}%)...`,
+      });
+    }
+
+    if (operation?.error) {
+      const opErr: any = new Error(
+        typeof operation.error?.message === "string"
+          ? operation.error.message
+          : JSON.stringify(operation.error)
+      );
+      if (typeof operation.error?.code === "number") {
+        opErr.status = operation.error.code;
+      }
+      throw opErr;
+    }
+
+    const generatedVideoObj =
+      operation?.response?.generatedVideos?.[0]?.video ||
+      operation?.response?.generateVideoResponse?.generatedSamples?.[0]?.video ||
+      operation?.response?.videos?.[0];
+
+    const videoUri =
+      typeof generatedVideoObj?.uri === "string" ? generatedVideoObj.uri.trim() : "";
+    const inlineVideoBytes =
+      typeof generatedVideoObj?.videoBytes === "string"
+        ? generatedVideoObj.videoBytes.trim()
+        : "";
+
+    let mp4Buffer: Buffer;
+
+    if (inlineVideoBytes) {
+      const cleanB64 = inlineVideoBytes.includes(",")
+        ? inlineVideoBytes.split(",")[1] || ""
+        : inlineVideoBytes;
+      mp4Buffer = Buffer.from(cleanB64, "base64");
+    } else if (videoUri) {
+      await onProgress?.({
+        elapsedMs: Date.now() - startedAt,
+        pollCount,
+        percent: 94,
+        message: "Mengunduh & menyimpan video...",
+      });
+
+      const downloadController = new AbortController();
+      const onParentAbort = () => downloadController.abort();
+      signal?.addEventListener("abort", onParentAbort, { once: true });
+      downloadTimeoutId = setTimeout(() => downloadController.abort(), 45_000);
+
+      try {
+        const downloadRes = await fetch(videoUri, {
+          headers: {
+            "x-goog-api-key": apiKey,
+          },
+          redirect: "follow",
+          signal: downloadController.signal,
+        });
+
+        if (!downloadRes.ok) {
+          const dlErrText = await downloadRes.text().catch(() => "");
+          const dlErr: any = new Error(
+            dlErrText || `Failed downloading generated video (HTTP ${downloadRes.status})`
+          );
+          dlErr.status = downloadRes.status;
+          throw dlErr;
+        }
+
+        mp4Buffer = Buffer.from(await downloadRes.arrayBuffer());
+      } finally {
+        if (downloadTimeoutId !== null) {
+          clearTimeout(downloadTimeoutId);
+          downloadTimeoutId = null;
+        }
+        signal?.removeEventListener("abort", onParentAbort);
+      }
+    } else {
+      throw new Error(`Model "${activeVideoModel}" finished without returning a video URI.`);
+    }
+
+    if (!mp4Buffer || mp4Buffer.byteLength < 512) {
+      throw new Error("Downloaded video buffer is empty or corrupted.");
+    }
+
+    const storagePath = `videos/${Date.now()}-${randomUUID()}.mp4`;
+    const uploadedVideoUrl = await uploadBufferToSupabaseMedia({
+      buffer: mp4Buffer,
+      storagePath,
+      contentType: "video/mp4",
+    });
+
+    if (uploadedVideoUrl) {
+      return {
+        url: uploadedVideoUrl,
+        mimeType: "video/mp4",
+        modelUsed: activeVideoModel,
+        aspectRatio: resolvedRatio,
+        storage: "supabase",
+      };
+    }
+
+    const proxyUrl = await storeTempVideoForProxy(mp4Buffer, "video/mp4");
+    console.warn(
+      `[GeminiMediaStorage] Supabase video upload unavailable; serving clean proxy URL ${proxyUrl}`
+    );
+
+    return {
+      url: proxyUrl,
+      mimeType: "video/mp4",
+      modelUsed: activeVideoModel,
+      aspectRatio: resolvedRatio,
+      storage: "backend-proxy",
+    };
+  } catch (err: any) {
+    throw classifyAndLogGeminiMediaError(err, "video", activeVideoModel);
+  } finally {
+    if (downloadTimeoutId !== null) {
+      clearTimeout(downloadTimeoutId);
+      downloadTimeoutId = null;
+    }
+  }
+}
+
+// ============================================================================
+// High-Level Wrappers Used by Manual Endpoints & Chat Media Pipeline
+// ============================================================================
+
+export interface GeneratedImageResult {
+  url: string;
+  source: "gemini-native";
+  modelUsed: string;
+  aspectRatio: ImageAspectRatio;
+  seed: number;
+  mediaPrompt: string;
+  enhancedPrompt: string;
+  revisedPrompt: string;
+  originalPrompt: string;
 }
 
 export interface GenerateImageOptions {
   originalPrompt?: string;
+  aspectRatio?: string;
   seed?: number;
+  signal?: AbortSignal;
 }
 
-function detectBinaryImageMime(bytes: Uint8Array, fallback = "image/jpeg"): string {
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return "image/jpeg";
-  }
-  if (
-    bytes.length >= 4 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47
-  ) {
-    return "image/png";
-  }
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return "image/webp";
-  }
-  return fallback.startsWith("image/") ? fallback : "image/jpeg";
-}
-
-async function tryCloudflareWorkersAiImage(
-  prompt: string,
-  seed: number
-): Promise<{ buffer: Buffer; mimeType: string } | null> {
-  const accountId = (process.env.CLOUDFLARE_ACCOUNT_ID || "").trim();
-  const apiToken = (process.env.CLOUDFLARE_API_TOKEN || "").trim();
-  if (!accountId || !apiToken) return null;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 16_000);
-  try {
-    const cfUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(
-      accountId
-    )}/ai/run/@cf/black-forest-labs/flux-1-schnell`;
-    const res = await fetch(cfUrl, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        prompt,
-        steps: 6,
-        seed: seed % 2_147_483_647,
-      }),
-      signal: controller.signal,
-    });
-
-    if (!res.ok) {
-      const errSnippet = await res.text().catch(() => "");
-      console.warn(
-        `[mediaGen] Cloudflare Workers AI returned HTTP ${res.status}: ${errSnippet.slice(0, 160)}`
-      );
-      return null;
-    }
-
-    const ct = (res.headers.get("content-type") || "").toLowerCase();
-    if (ct.includes("application/json")) {
-      const json = (await res.json()) as any;
-      const rawB64 = String(json?.result?.image || json?.image || "").trim();
-      if (!rawB64) return null;
-      const cleanB64 = rawB64.includes(",") ? rawB64.split(",")[1] || "" : rawB64;
-      const buf = Buffer.from(cleanB64, "base64");
-      if (buf.byteLength >= 512) {
-        return { buffer: buf, mimeType: detectBinaryImageMime(buf, "image/jpeg") };
-      }
-      return null;
-    }
-
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.byteLength >= 512) {
-      return { buffer: buf, mimeType: detectBinaryImageMime(buf, ct || "image/png") };
-    }
-    return null;
-  } catch (err: any) {
-    console.warn("[mediaGen] Cloudflare Workers AI error, falling back:", err?.message || err);
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * Server-side binary image fetcher used by `GET /api/image` on backend:
- * 1. Primary: Cloudflare Workers AI (`@cf/black-forest-labs/flux-1-schnell`, 100% watermark-free)
- * 2. Fallback: Pollinations (`nologo=true&enhance=false` + `POLLINATIONS_API_KEY` / `POLLINATIONS_REFERRER` headers)
- */
 export async function fetchServerSideGeneratedImageBuffer(params: {
   prompt: string;
-  seed?: number | string;
-  width?: number;
-  height?: number;
+  aspectRatio?: string;
+  signal?: AbortSignal;
 }): Promise<{ buffer: Buffer; mimeType: string }> {
-  const cleanPrompt = sanitizeCleanMediaPrompt(params.prompt).slice(0, 800);
-  const parsedSeed = Number.parseInt(String(params.seed || ""), 10);
-  const seed =
-    Number.isFinite(parsedSeed) && parsedSeed > 0
-      ? parsedSeed
-      : randomInt(100_000, 999_999_999);
-  const width =
-    typeof params.width === "number" && params.width >= 256 && params.width <= 1024
-      ? Math.round(params.width)
-      : 1024;
-  const height =
-    typeof params.height === "number" && params.height >= 256 && params.height <= 1024
-      ? Math.round(params.height)
-      : 1024;
-
-  const cfImage = await tryCloudflareWorkersAiImage(cleanPrompt, seed);
-  if (cfImage) {
-    return cfImage;
-  }
-
-  const pollenKey = (process.env.POLLINATIONS_API_KEY || "").trim();
-  const pollenReferrer = (process.env.POLLINATIONS_REFERRER || "").trim();
-  const headers: Record<string, string> = {
-    Accept: "image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.8",
-    "User-Agent": "AxiomaServer/2.5",
+  const generated = await generateImageWithGemini(params.prompt, params.aspectRatio, {
+    signal: params.signal,
+  });
+  return {
+    buffer: generated.buffer,
+    mimeType: generated.mimeType,
   };
-  if (pollenKey) headers["Authorization"] = `Bearer ${pollenKey}`;
-  if (pollenReferrer) headers["Referer"] = pollenReferrer;
-
-  const buildQuery = (model: "flux" | "turbo", w: number, h: number) => {
-    const q = new URLSearchParams({
-      width: String(w),
-      height: String(h),
-      seed: String(seed),
-      model,
-      nologo: "true",
-      enhance: "false",
-      private: "true",
-    });
-    if (pollenReferrer) q.set("referrer", pollenReferrer);
-    return q.toString();
-  };
-
-  const encodedPrompt = encodeURIComponent(cleanPrompt);
-  const candidateUrls: string[] = [];
-  if (pollenKey) {
-    candidateUrls.push(
-      `https://gen.pollinations.ai/image/${encodedPrompt}?${buildQuery("flux", width, height)}`
-    );
-  }
-  candidateUrls.push(
-    `https://image.pollinations.ai/prompt/${encodedPrompt}?${buildQuery("flux", width, height)}`,
-    `https://image.pollinations.ai/prompt/${encodedPrompt}?${buildQuery(
-      "turbo",
-      Math.min(width, 800),
-      Math.min(height, 800)
-    )}`
-  );
-
-  let lastErr: unknown = null;
-  for (const url of candidateUrls) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 18_000);
-    try {
-      const res = await fetch(url, { headers, signal: controller.signal });
-      if (res.ok) {
-        const ct = (res.headers.get("content-type") || "").toLowerCase();
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (ct.startsWith("image/") && buf.byteLength >= 512) {
-          return { buffer: buf, mimeType: detectBinaryImageMime(buf, ct) };
-        }
-      } else {
-        lastErr = new Error(`Pollinations HTTP ${res.status}`);
-      }
-    } catch (e) {
-      lastErr = e;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  throw lastErr instanceof Error ? lastErr : new Error("All upstream image providers failed.");
 }
 
-/**
- * Generates an HD Image using ONLY the clean English `mediaPrompt` (never raw user conversational text):
- * 1. Primary (if `CLOUDFLARE_ACCOUNT_ID` & `CLOUDFLARE_API_TOKEN` set on backend): Cloudflare Workers AI (`@cf/black-forest-labs/flux-1-schnell`, 100% watermark-free)
- * 2. Secondary: Google Imagen 3 (`imagen-3.0-generate-002:predict`)
- * 3. Server-Wrapped Proxy Route (`/api/image?...`): routes through server-side Cloudflare Workers AI / authenticated Pollinations (`nologo=true&enhance=false`) so the client NEVER hits `pollinations.ai` directly.
- */
 export async function generateMediaImage(
   mediaPromptInput: string,
   optionsOrLegacyStrict?: string | GenerateImageOptions
@@ -477,99 +1109,17 @@ export async function generateMediaImage(
       ? Math.trunc(opts.seed)
       : randomInt(100_000, 999_999_999);
 
-  // 1. Primary Watermark-Free Provider: Cloudflare Workers AI (`@cf/black-forest-labs/flux-1-schnell`)
-  const cfResult = await tryCloudflareWorkersAiImage(cleanMediaPrompt, seed);
-  if (cfResult) {
-    return {
-      url: `data:${cfResult.mimeType};base64,${cfResult.buffer.toString("base64")}`,
-      source: "cloudflare-flux",
-      seed,
-      mediaPrompt: cleanMediaPrompt,
-      enhancedPrompt: cleanMediaPrompt,
-      revisedPrompt: cleanMediaPrompt,
-      originalPrompt,
-    };
-  }
-
-  // 2. Secondary Watermark-Free Provider: Google Imagen 3 (authenticates via `x-goog-api-key` header)
-  const geminiApiKey = getGeminiApiKey();
-  if (geminiApiKey) {
-    try {
-      const imagenUrl =
-        "https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict";
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 12_000);
-
-      const res = await fetch(imagenUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "x-goog-api-key": geminiApiKey,
-        },
-        body: JSON.stringify({
-          instances: [{ prompt: cleanMediaPrompt }],
-          parameters: {
-            sampleCount: 1,
-            aspectRatio: "1:1",
-            outputMimeType: "image/jpeg",
-            seed,
-          },
-        }),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-
-      if (res.ok) {
-        const data = (await res.json()) as any;
-        const base64Data = data.predictions?.[0]?.bytesBase64Encoded;
-        if (base64Data && typeof base64Data === "string" && base64Data.length > 100) {
-          const mimeType = data.predictions?.[0]?.mimeType || "image/jpeg";
-          return {
-            url: `data:${mimeType};base64,${base64Data}`,
-            source: "imagen-3",
-            seed,
-            mediaPrompt: cleanMediaPrompt,
-            enhancedPrompt: cleanMediaPrompt,
-            revisedPrompt: cleanMediaPrompt,
-            originalPrompt,
-          };
-        }
-      } else {
-        const errorData = await res.json().catch(() => ({}));
-        console.info(
-          `[mediaGen] Imagen 3 returned status ${res.status}. Seamlessly routing to /api/image server proxy.`,
-          errorData?.error?.message || res.statusText
-        );
-      }
-    } catch (imagenErr: any) {
-      console.info(
-        `[mediaGen] Imagen 3 call error (${imagenErr?.message}). Seamlessly routing to /api/image server proxy.`
-      );
-    }
-  }
-
-  // 3. Server-side `/api/image` proxy URL (client never contacts pollinations.ai directly;
-  // server proxy applies Cloudflare Workers AI or Pollinations with `nologo=true&enhance=false` & server credentials)
-  const urlReadyPrompt = cleanMediaPrompt
-    .replace(/[\[\]]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  const boundedPrompt =
-    urlReadyPrompt.length > 720
-      ? urlReadyPrompt.slice(0, 720).replace(/\s+\S*$/, "")
-      : urlReadyPrompt;
-
-  const proxyParams = new URLSearchParams({
-    prompt: boundedPrompt || "detailed visual scene",
-    seed: String(seed),
-    width: "1024",
-    height: "1024",
-  });
-  const serverProxyUrl = `/api/image?${proxyParams.toString().replace(/\(/g, "%28").replace(/\)/g, "%29")}`;
+  const generated = await generateImageWithGemini(
+    cleanMediaPrompt,
+    opts.aspectRatio || normalizeImageAspectRatio(undefined, `${originalPrompt} ${cleanMediaPrompt}`),
+    { signal: opts.signal }
+  );
 
   return {
-    url: serverProxyUrl,
-    source: "server-proxy",
+    url: generated.url,
+    source: "gemini-native",
+    modelUsed: generated.modelUsed,
+    aspectRatio: generated.aspectRatio,
     seed,
     mediaPrompt: cleanMediaPrompt,
     enhancedPrompt: cleanMediaPrompt,
@@ -578,277 +1128,32 @@ export async function generateMediaImage(
   };
 }
 
-function stripQueryParams(url: string): string {
-  return (url || "").split("?")[0].trim();
-}
-
-async function searchPexelsVideo(
-  query: string,
-  excludeUrl?: string
-): Promise<string | null> {
-  const pexelsKey = (process.env.PEXELS_API_KEY || "").trim();
-  if (!pexelsKey || !query.trim()) return null;
-
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6_000);
-    const res = await fetch(
-      `https://api.pexels.com/videos/search?query=${encodeURIComponent(
-        query.trim()
-      )}&per_page=8&orientation=landscape`,
-      {
-        headers: { Authorization: pexelsKey },
-        signal: controller.signal,
-      }
-    );
-    clearTimeout(timer);
-    if (!res.ok) return null;
-
-    const data = (await res.json()) as any;
-    const videos = Array.isArray(data?.videos) ? data.videos : [];
-    const candidates: string[] = [];
-    const excludedBase = excludeUrl ? stripQueryParams(excludeUrl) : "";
-
-    for (const vid of videos) {
-      const files = Array.isArray(vid?.video_files) ? vid.video_files : [];
-      const hd =
-        files.find((f: any) => f?.file_type === "video/mp4" && f?.quality === "hd" && f?.link) ||
-        files.find((f: any) => f?.file_type === "video/mp4" && f?.link) ||
-        files[0];
-      if (hd?.link && typeof hd.link === "string") {
-        if (!excludedBase || stripQueryParams(hd.link) !== excludedBase) {
-          candidates.push(hd.link);
-        }
-      }
-    }
-
-    if (candidates.length > 0) {
-      // Pick from top relevant hits (top 3) so repeated prompts don't return stale identical video
-      const pool = candidates.slice(0, Math.min(3, candidates.length));
-      return pool[randomInt(0, pool.length)];
-    }
-  } catch (err: any) {
-    console.warn(`[mediaGen] Pexels search failed for "${query}":`, err?.message || err);
-  }
-  return null;
-}
-
-async function searchPixabayVideo(
-  query: string,
-  excludeUrl?: string
-): Promise<string | null> {
-  const pixabayKey = (process.env.PIXABAY_API_KEY || "").trim();
-  if (!pixabayKey || !query.trim()) return null;
-
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6_000);
-    const res = await fetch(
-      `https://pixabay.com/api/videos/?key=${encodeURIComponent(
-        pixabayKey
-      )}&q=${encodeURIComponent(query.trim())}&per_page=8`,
-      { signal: controller.signal }
-    );
-    clearTimeout(timer);
-    if (!res.ok) return null;
-
-    const data = (await res.json()) as any;
-    const hits = Array.isArray(data?.hits) ? data.hits : [];
-    const candidates: string[] = [];
-    const excludedBase = excludeUrl ? stripQueryParams(excludeUrl) : "";
-
-    for (const hit of hits) {
-      const url =
-        hit?.videos?.medium?.url ||
-        hit?.videos?.small?.url ||
-        hit?.videos?.large?.url;
-      if (typeof url === "string" && url.startsWith("http")) {
-        if (!excludedBase || stripQueryParams(url) !== excludedBase) {
-          candidates.push(url);
-        }
-      }
-    }
-
-    if (candidates.length > 0) {
-      const pool = candidates.slice(0, Math.min(3, candidates.length));
-      return pool[randomInt(0, pool.length)];
-    }
-  } catch (err: any) {
-    console.warn(`[mediaGen] Pixabay search failed for "${query}":`, err?.message || err);
-  }
-  return null;
-}
-
-const NON_BROLL_TITLE_REGEX =
-  /\b(lecture|conference|talk|speech|tutorial|webinar|slides|presentation|podcast|interview|wikipedia|wiki|course|seminar|keynote)\b/i;
-
-async function searchWikimediaVideo(
-  query: string,
-  excludeUrl?: string
-): Promise<string | null> {
-  if (!query.trim()) return null;
-
-  try {
-    const searchUrl = `https://commons.wikimedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
-      `${query.trim()} filetype:video`
-    )}&srnamespace=6&srlimit=10&format=json`;
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6_000);
-    const res = await fetch(searchUrl, {
-      headers: { "User-Agent": "AxiomaAI/1.0 (https://axioma.my.id)" },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    if (!res.ok) return null;
-    const data = (await res.json()) as any;
-    const hits = Array.isArray(data?.query?.search) ? data.query.search : [];
-    if (hits.length === 0) return null;
-
-    const sortedTitles = hits
-      .map((h: any) => String(h?.title || ""))
-      .filter(Boolean)
-      .sort((a: string, b: string) => {
-        const aLecture = NON_BROLL_TITLE_REGEX.test(a) ? 1 : 0;
-        const bLecture = NON_BROLL_TITLE_REGEX.test(b) ? 1 : 0;
-        return aLecture - bLecture;
-      })
-      .slice(0, 8);
-
-    const titles = sortedTitles.join("|");
-    if (!titles) return null;
-
-    const infoController = new AbortController();
-    const infoTimer = setTimeout(() => infoController.abort(), 6_000);
-    const infoUrl = `https://commons.wikimedia.org/w/api.php?action=query&titles=${encodeURIComponent(
-      titles
-    )}&prop=imageinfo&iiprop=url|mime&format=json`;
-    const infoRes = await fetch(infoUrl, {
-      headers: { "User-Agent": "AxiomaAI/1.0 (https://axioma.my.id)" },
-      signal: infoController.signal,
-    });
-    clearTimeout(infoTimer);
-
-    if (!infoRes.ok) return null;
-    const infoData = (await infoRes.json()) as any;
-    const pages = infoData?.query?.pages || {};
-
-    const brollMp4: string[] = [];
-    const brollWebm: string[] = [];
-    const fallbackMp4: string[] = [];
-    const fallbackWebm: string[] = [];
-    const excludedBase = excludeUrl ? stripQueryParams(excludeUrl) : "";
-
-    for (const key of Object.keys(pages)) {
-      const pageTitle = String(pages[key]?.title || "");
-      const url = pages[key]?.imageinfo?.[0]?.url;
-      const mime = String(pages[key]?.imageinfo?.[0]?.mime || "").toLowerCase();
-      if (typeof url !== "string" || !url.startsWith("http")) continue;
-      if (excludedBase && stripQueryParams(url) === excludedBase) continue;
-
-      const isLecture = NON_BROLL_TITLE_REGEX.test(pageTitle);
-      const isMp4 = url.endsWith(".mp4") || mime.includes("mp4");
-      const isWebm = url.endsWith(".webm") || mime.includes("webm");
-
-      if (isMp4) {
-        (isLecture ? fallbackMp4 : brollMp4).push(url);
-      } else if (isWebm) {
-        (isLecture ? fallbackWebm : brollWebm).push(url);
-      }
-    }
-
-    const ordered = [...brollMp4, ...brollWebm, ...fallbackMp4, ...fallbackWebm];
-    if (ordered.length > 0) {
-      const pool = ordered.slice(0, Math.min(2, ordered.length));
-      return pool[randomInt(0, pool.length)];
-    }
-  } catch (err: any) {
-    console.warn(`[mediaGen] Wikimedia search error for "${query}":`, err?.message || err);
-  }
-
-  return null;
-}
-
-async function fetchRelevantStockVideo(
-  keywords: string[],
-  excludeUrl?: string
-): Promise<{
-  url: string;
-  matchedQuery: string;
-  provider: "pexels" | "pixabay" | "wikimedia";
-} | null> {
-  const uniqueKw = Array.from(
-    new Set(
-      keywords
-        .map((k) => k.trim().toLowerCase().replace(/[^a-z0-9-]/g, ""))
-        .filter((k) => k.length >= 2 && !STOP_WORDS.has(k))
-    )
-  );
-  const queriesToTry: string[] = [];
-
-  if (uniqueKw.length >= 3) {
-    queriesToTry.push(uniqueKw.slice(0, 4).join(" "));
-  }
-  if (uniqueKw.length >= 2) {
-    queriesToTry.push(uniqueKw.slice(0, 2).join(" "));
-  }
-  if (uniqueKw.length >= 1) {
-    queriesToTry.push(uniqueKw[0]);
-  }
-  if (uniqueKw.length >= 2 && uniqueKw[1] !== uniqueKw[0]) {
-    queriesToTry.push(uniqueKw[1]);
-  }
-
-  if ((process.env.PEXELS_API_KEY || "").trim()) {
-    for (const q of queriesToTry) {
-      const url = await searchPexelsVideo(q, excludeUrl);
-      if (url) {
-        console.info(`[mediaGen] Matched Pexels stock video for query="${q}"`);
-        return { url, matchedQuery: q, provider: "pexels" };
-      }
-    }
-  }
-
-  if ((process.env.PIXABAY_API_KEY || "").trim()) {
-    for (const q of queriesToTry) {
-      const url = await searchPixabayVideo(q, excludeUrl);
-      if (url) {
-        console.info(`[mediaGen] Matched Pixabay stock video for query="${q}"`);
-        return { url, matchedQuery: q, provider: "pixabay" };
-      }
-    }
-  }
-
-  for (const q of queriesToTry) {
-    const url = await searchWikimediaVideo(q, excludeUrl);
-    if (url) {
-      console.info(`[mediaGen] Matched Wikimedia stock video for query="${q}"`);
-      return { url, matchedQuery: q, provider: "wikimedia" };
-    }
-  }
-
-  console.warn(
-    `[mediaGen] All progressive video queries returned 0 hits (${queriesToTry.join(" | ")}); returning null.`
-  );
-  return null;
+export interface GeneratedVideoResult {
+  status: "completed";
+  jobId: string;
+  messageId?: string;
+  videoUrl: string;
+  modelUsed: string;
+  aspectRatio: VideoAspectRatio;
+  mediaPrompt: string;
+  enhancedPrompt: string;
+  revisedPrompt: string;
+  originalPrompt: string;
+  provider: "gemini-veo";
+  message: string;
 }
 
 export interface GenerateVideoOptions {
   originalPrompt?: string;
-  searchKeywords?: string;
+  aspectRatio?: string;
   jobId?: string;
   messageId?: string;
   chatId?: string;
   userId?: string;
-  excludeVideoUrl?: string;
+  signal?: AbortSignal;
+  onProgress?: (update: VideoProgressUpdate) => void | Promise<void>;
 }
 
-/**
- * Generates or retrieves a matching video:
- * - Generative AI (Google Veo 2): receives ONLY the clean `mediaPrompt`, with async job strictly bound to `jobId` & `messageId`.
- * - Stock Video APIs (Pexels / Pixabay / Wikimedia): receives ONLY concise 2–4 word English `searchKeywords` + anti-cache selection.
- */
 export async function generateMediaVideo(
   mediaPromptInput: string,
   optionsOrLegacyStrict?: string | GenerateVideoOptions
@@ -871,128 +1176,25 @@ export async function generateMediaVideo(
   const jobId = (opts.jobId || opts.messageId || randomUUID()).trim();
   const messageId = (opts.messageId || jobId).trim();
 
-  // Resolve 2–4 concise English keywords for Stock Video APIs
-  const providedKwTokens = (opts.searchKeywords || "")
-    .toLowerCase()
-    .replace(/[^a-z\s]/g, " ")
-    .split(/\s+/)
-    .filter((w) => w.length >= 2 && !STOP_WORDS.has(w))
-    .slice(0, 4);
-
-  const searchKeywordsArr =
-    providedKwTokens.length >= 1
-      ? providedKwTokens
-      : await extractVideoSearchKeywords(cleanMediaPrompt);
-  const searchKeywordsStr = searchKeywordsArr.join(" ");
-  const geminiApiKey = getGeminiApiKey();
-
-  // 1. Generative Video Provider (Google Veo 2) — sends ONLY clean `cleanMediaPrompt` & `x-goog-api-key` header
-  if (geminiApiKey) {
-    try {
-      const veoUrl =
-        "https://generativelanguage.googleapis.com/v1beta/models/veo-2.0-generate-001:predictLongRunning";
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10_000);
-
-      const res = await fetch(veoUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "x-goog-api-key": geminiApiKey,
-        },
-        body: JSON.stringify({
-          instances: [{ prompt: cleanMediaPrompt }],
-          parameters: {
-            sampleCount: 1,
-            aspectRatio: "16:9",
-            durationSeconds: 5,
-          },
-        }),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-
-      if (res.ok) {
-        const data = (await res.json()) as any;
-        if (data?.name && typeof data.name === "string") {
-          const previewStock = await fetchRelevantStockVideo(
-            searchKeywordsArr,
-            opts.excludeVideoUrl
-          );
-          const withAntiCacheUrl = previewStock?.url
-            ? `${previewStock.url}${previewStock.url.includes("?") ? "&" : "?"}v=${encodeURIComponent(
-                jobId.slice(0, 8)
-              )}`
-            : undefined;
-
-          saveVideoJob({
-            jobId,
-            messageId,
-            chatId: opts.chatId,
-            userId: opts.userId,
-            operationName: data.name,
-            mediaPrompt: cleanMediaPrompt,
-            searchKeywords: previewStock?.matchedQuery || searchKeywordsStr,
-            status: "pending",
-            videoUrl: withAntiCacheUrl,
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          });
-
-          return {
-            status: "pending",
-            jobId,
-            messageId,
-            operationName: data.name,
-            videoUrl: withAntiCacheUrl,
-            mediaPrompt: cleanMediaPrompt,
-            enhancedPrompt: cleanMediaPrompt,
-            revisedPrompt: cleanMediaPrompt,
-            originalPrompt,
-            searchKeywords: previewStock?.matchedQuery || searchKeywordsStr,
-            provider: "veo-2",
-            message: "Video sedang dirender.",
-          };
-        }
-      }
-    } catch {
-      console.info("[mediaGen] Veo 2 unavailable, activating progressive English stock video match.");
-    }
-  }
-
-  // 2. Stock Video API Fallback — sends ONLY concise 2–4 word English `searchKeywordsArr`
-  const stockMatch = await fetchRelevantStockVideo(searchKeywordsArr, opts.excludeVideoUrl);
-  if (!stockMatch) {
-    return {
-      status: "not_found",
-      jobId,
-      messageId,
-      videoUrl: undefined,
-      mediaPrompt: cleanMediaPrompt,
-      enhancedPrompt: cleanMediaPrompt,
-      revisedPrompt: cleanMediaPrompt,
-      originalPrompt,
-      searchKeywords: searchKeywordsStr,
-      message:
-        "Belum ditemukan video yang sesuai dengan permintaan Anda. Coba ubah atau perjelas deskripsi adegan.",
-    };
-  }
-
-  const antiCacheVideoUrl = `${stockMatch.url}${
-    stockMatch.url.includes("?") ? "&" : "?"
-  }v=${encodeURIComponent(jobId.slice(0, 8))}`;
+  const generated = await generateVideoWithGemini(
+    cleanMediaPrompt,
+    opts.aspectRatio || normalizeVideoAspectRatio(undefined, `${originalPrompt} ${cleanMediaPrompt}`),
+    opts.onProgress,
+    { signal: opts.signal }
+  );
 
   return {
     status: "completed",
     jobId,
     messageId,
-    videoUrl: antiCacheVideoUrl,
+    videoUrl: generated.url,
+    modelUsed: generated.modelUsed,
+    aspectRatio: generated.aspectRatio,
     mediaPrompt: cleanMediaPrompt,
     enhancedPrompt: cleanMediaPrompt,
     revisedPrompt: cleanMediaPrompt,
     originalPrompt,
-    searchKeywords: stockMatch.matchedQuery || searchKeywordsStr,
-    provider: stockMatch.provider,
+    provider: "gemini-veo",
     message: "Video berhasil dirender.",
   };
 }

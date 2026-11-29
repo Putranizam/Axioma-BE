@@ -28,6 +28,7 @@ import {
   type Content,
   type GenerateContentConfig,
   type Part,
+  type Tool,
   getGeminiApiKey,
   getProModelChain,
   getOmniModelChain,
@@ -48,10 +49,18 @@ import {
   COOLDOWN_DURATIONS,
 } from "./geminiModels";
 import {
+  bindMediaSupabaseClient,
+  generateImageWithGemini,
+  generateVideoWithGemini,
   generateMediaImage,
   generateMediaVideo,
-  pollVideoJobById,
   fetchServerSideGeneratedImageBuffer,
+  getTempProxyVideoEntry,
+  GEMINI_MEDIA_TOOLS,
+  GeminiMediaError,
+  classifyAndLogGeminiMediaError,
+  getActiveGeminiImageModel,
+  getActiveGeminiVideoModel,
 } from "./mediaGen";
 import { detectDirectMediaIntent } from "./utils/mediaIntentDetector";
 import { buildStrictVisualPrompt } from "./utils/strictVisualPrompt";
@@ -488,6 +497,7 @@ const supabase = createClient(supabaseUrl, supabaseServiceKey, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
 bindQuotaSupabaseClient(supabase);
+bindMediaSupabaseClient(supabase);
 
 // 3. Gemini API Integration (`@google/genai`, `x-goog-api-key`) & 4. Axioma Persona
 const geminiApiKey = getGeminiApiKey();
@@ -565,6 +575,7 @@ function buildModelGenerationConfig(
     extraInstruction?: string;
     thinkingMode?: string;
     signal?: AbortSignal;
+    tools?: Tool[];
   }
 ): GenerateContentConfig {
   const thinkingMode = options?.thinkingMode || "quick";
@@ -587,6 +598,7 @@ function buildModelGenerationConfig(
     temperature: profile.temperature,
     ...(isDeepOrArchitect ? { maxOutputTokens: 8192 } : {}),
     ...(thinkingConfig ? { thinkingConfig } : {}),
+    ...(options?.tools && options.tools.length > 0 ? { tools: options.tools } : {}),
     ...(options?.signal ? { abortSignal: options.signal } : {}),
   };
 }
@@ -1328,16 +1340,6 @@ function extractMediaContextFromHistoryRows(
         } catch {
           // Ignore malformed relative URL
         }
-      } else {
-        const pollinationsMatch = imageUrl.match(/pollinations\.ai\/(?:prompt|image)\/([^?#]+)/i);
-        if (pollinationsMatch?.[1]) {
-          try {
-            const decoded = decodeURIComponent(pollinationsMatch[1]).trim();
-            if (decoded) recoveredPrompt = decoded;
-          } catch {
-            // Ignore malformed URI encoding
-          }
-        }
       }
       const prevUser = i > 0 && rows[i - 1]?.role === "user" ? rows[i - 1].content.trim() : "";
       return {
@@ -1725,6 +1727,7 @@ async function generateWithFallbackAndRetry(
   options?: {
     customChain?: readonly string[];
     thinkingMode?: string;
+    tools?: Tool[];
   }
 ): Promise<{
   text: string;
@@ -1736,6 +1739,10 @@ async function generateWithFallbackAndRetry(
   fallbackOverheadMs: number;
   attempts: AiAttemptLog[];
   usage?: GeminiTokenUsage;
+  mediaToolCall?: {
+    name: "generate_image" | "generate_video";
+    args: Record<string, unknown>;
+  };
 }> {
   const setupDeadline = Date.now() + AI_TOTAL_SETUP_BUDGET_MS;
   const overallAiStart = Date.now();
@@ -1844,6 +1851,7 @@ async function generateWithFallbackAndRetry(
         extraInstruction,
         thinkingMode: effectiveThinkingMode,
         signal: controller.signal,
+        tools: options?.tools,
       });
 
       const executeWithConfig = async (activeGenConfig: GenerateContentConfig): Promise<{
@@ -1853,6 +1861,10 @@ async function generateWithFallbackAndRetry(
         streamMs: number;
         totalAiMs: number;
         usage?: GeminiTokenUsage;
+        mediaToolCall?: {
+          name: "generate_image" | "generate_video";
+          args: Record<string, unknown>;
+        };
       }> => {
         if (onChunk) {
           const stream = await generateGeminiContentStream({
@@ -1861,6 +1873,12 @@ async function generateWithFallbackAndRetry(
             config: activeGenConfig,
           });
           let latestUsage: GeminiTokenUsage | undefined;
+          let detectedMediaToolCall:
+            | {
+                name: "generate_image" | "generate_video";
+                args: Record<string, unknown>;
+              }
+            | undefined;
 
           for await (const chunk of stream) {
             armChunkIdleTimer();
@@ -1868,11 +1886,40 @@ async function generateWithFallbackAndRetry(
             if (chunkUsage) {
               latestUsage = chunkUsage;
             }
+
+            const fnCalls = chunk?.functionCalls;
+            if (Array.isArray(fnCalls) && fnCalls.length > 0) {
+              const matchedFn = fnCalls.find(
+                (fn) => fn?.name === "generate_image" || fn?.name === "generate_video"
+              );
+              if (matchedFn && (matchedFn.name === "generate_image" || matchedFn.name === "generate_video")) {
+                if (firstChunkMs === 0) {
+                  firstChunkMs = Date.now() - attemptStartedAt;
+                }
+                detectedMediaToolCall = {
+                  name: matchedFn.name,
+                  args:
+                    matchedFn.args && typeof matchedFn.args === "object"
+                      ? (matchedFn.args as Record<string, unknown>)
+                      : {},
+                };
+                continue;
+              }
+            }
+
             let piece = "";
             try {
-              piece = chunk?.text || "";
+              const rawParts = chunk?.candidates?.[0]?.content?.parts;
+              if (Array.isArray(rawParts)) {
+                piece = rawParts
+                  .filter((p: any) => typeof p?.text === "string" && !p?.thought && !p?.functionCall)
+                  .map((p: any) => p.text)
+                  .join("");
+              } else {
+                piece = chunk?.text || "";
+              }
             } catch (chunkTextErr: any) {
-              if (chunksEmitted === 0) {
+              if (chunksEmitted === 0 && !detectedMediaToolCall) {
                 throw chunkTextErr;
               }
               log.warn(
@@ -1895,7 +1942,7 @@ async function generateWithFallbackAndRetry(
             }
           }
           clearActiveTimer();
-          if (!fullText.trim()) {
+          if (!fullText.trim() && !detectedMediaToolCall) {
             throw new Error("Gemini stream returned an empty response.");
           }
           const attemptElapsed = Date.now() - attemptStartedAt;
@@ -1906,6 +1953,7 @@ async function generateWithFallbackAndRetry(
             streamMs: Math.max(0, attemptElapsed - firstChunkMs),
             totalAiMs: Date.now() - overallAiStart,
             usage: latestUsage,
+            ...(detectedMediaToolCall ? { mediaToolCall: detectedMediaToolCall } : {}),
           };
         } else {
           const result = await generateGeminiContent({
@@ -1914,8 +1962,37 @@ async function generateWithFallbackAndRetry(
             config: activeGenConfig,
           });
           clearActiveTimer();
-          const text = result.text || "";
-          if (!text || !text.trim()) {
+          const fnCalls = result.functionCalls;
+          const matchedFn = Array.isArray(fnCalls)
+            ? fnCalls.find((fn) => fn?.name === "generate_image" || fn?.name === "generate_video")
+            : undefined;
+          const detectedMediaToolCall:
+            | {
+                name: "generate_image" | "generate_video";
+                args: Record<string, unknown>;
+              }
+            | undefined =
+            matchedFn && (matchedFn.name === "generate_image" || matchedFn.name === "generate_video")
+              ? {
+                  name: matchedFn.name,
+                  args:
+                    matchedFn.args && typeof matchedFn.args === "object"
+                      ? (matchedFn.args as Record<string, unknown>)
+                      : {},
+                }
+              : undefined;
+
+          const rawParts = result?.candidates?.[0]?.content?.parts;
+          const text = detectedMediaToolCall
+            ? Array.isArray(rawParts)
+              ? rawParts
+                  .filter((p: any) => typeof p?.text === "string" && !p?.thought && !p?.functionCall)
+                  .map((p: any) => p.text)
+                  .join("")
+              : ""
+            : result.text || "";
+
+          if ((!text || !text.trim()) && !detectedMediaToolCall) {
             throw new Error("Gemini returned an empty response.");
           }
           const usage = extractGeminiUsageMetadata(result.usageMetadata);
@@ -1927,6 +2004,7 @@ async function generateWithFallbackAndRetry(
             streamMs: 0,
             totalAiMs: Date.now() - overallAiStart,
             usage,
+            ...(detectedMediaToolCall ? { mediaToolCall: detectedMediaToolCall } : {}),
           };
         }
       };
@@ -1944,6 +2022,20 @@ async function generateWithFallbackAndRetry(
             const { thinkingConfig: _omit, ...configWithoutThinking } = genConfig;
             armFirstChunkTimer();
             return await executeWithConfig(configWithoutThinking);
+          }
+          const innerMsgLower = String(innerErr?.message || "").toLowerCase();
+          if (
+            chunksEmitted === 0 &&
+            genConfig.tools &&
+            (innerErr?.status === 400 || innerMsgLower.includes('"code":400') || innerMsgLower.includes('"code": 400')) &&
+            (innerMsgLower.includes("tool") || innerMsgLower.includes("function"))
+          ) {
+            console.warn(
+              `[GeminiConfig] Model "${modelName}" rejected function tools (400); retrying without tools...`
+            );
+            const { tools: _omitTools, thinkingConfig: _omitTc, ...plainConfig } = genConfig;
+            armFirstChunkTimer();
+            return await executeWithConfig(plainConfig);
           }
           throw innerErr;
         }
@@ -3471,7 +3563,62 @@ app.post(
   }
 );
 
-// Server-Side Watermark-Free Image Proxy Endpoint: GET /api/image
+// Safe Server-Side Video Proxy Endpoint: GET /api/media/video/:id (Range-capable, zero API key exposure)
+app.get("/api/media/video/:id", (req: Request, res: Response) => {
+  const videoId = String(req.params.id || "").trim();
+  const entry = getTempProxyVideoEntry(videoId);
+  if (!entry) {
+    return res.status(404).json({
+      success: false,
+      code: "video_not_found",
+      error: "Berkas video sementara tidak ditemukan atau telah kedaluwarsa.",
+    });
+  }
+
+  const totalSize = entry.sizeBytes;
+  const rangeHeader = req.headers.range;
+  res.setHeader("Accept-Ranges", "bytes");
+  res.setHeader("Content-Type", entry.mimeType || "video/mp4");
+  res.setHeader("Cache-Control", "private, max-age=1800");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+
+  if (rangeHeader) {
+    const parts = rangeHeader.replace(/bytes=/, "").split("-");
+    const start = Number.parseInt(parts[0] || "0", 10);
+    const end = parts[1] ? Number.parseInt(parts[1], 10) : totalSize - 1;
+    if (
+      Number.isNaN(start) ||
+      Number.isNaN(end) ||
+      start < 0 ||
+      end >= totalSize ||
+      start > end
+    ) {
+      res.status(416).setHeader("Content-Range", `bytes */${totalSize}`);
+      return res.end();
+    }
+    const chunkSize = end - start + 1;
+    res.status(206);
+    res.setHeader("Content-Range", `bytes ${start}-${end}/${totalSize}`);
+    res.setHeader("Content-Length", String(chunkSize));
+    const stream = fs.createReadStream(entry.filePath, { start, end });
+    stream.on("error", () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    return stream.pipe(res);
+  }
+
+  res.status(200);
+  res.setHeader("Content-Length", String(totalSize));
+  const fullStream = fs.createReadStream(entry.filePath);
+  fullStream.on("error", () => {
+    if (!res.headersSent) res.status(500).end();
+    else res.end();
+  });
+  return fullStream.pipe(res);
+});
+
+// Server-Side Native Gemini Image Endpoint: GET /api/image
 app.get("/api/image", async (req: Request, res: Response) => {
   const rawPrompt = typeof req.query.prompt === "string" ? req.query.prompt.trim() : "";
   if (!rawPrompt) {
@@ -3482,17 +3629,22 @@ app.get("/api/image", async (req: Request, res: Response) => {
     });
   }
 
+  const abortController = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) {
+      abortController.abort();
+    }
+  });
+
   try {
-    const seed = typeof req.query.seed === "string" ? req.query.seed : undefined;
-    const width = req.query.width ? Number(req.query.width) : 1024;
-    const height = req.query.height ? Number(req.query.height) : 1024;
+    const aspectRatio =
+      typeof req.query.aspectRatio === "string" ? req.query.aspectRatio : undefined;
     const fresh = req.query.fresh === "1";
 
     const img = await fetchServerSideGeneratedImageBuffer({
       prompt: rawPrompt,
-      seed,
-      width,
-      height,
+      aspectRatio,
+      signal: abortController.signal,
     });
 
     res.setHeader("Content-Type", img.mimeType || "image/jpeg");
@@ -3500,11 +3652,16 @@ app.get("/api/image", async (req: Request, res: Response) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     return res.status(200).send(img.buffer);
   } catch (err: any) {
-    console.error("[GET /api/image] Upstream image proxy failed:", err?.message || err);
-    return res.status(502).json({
+    const classified = classifyAndLogGeminiMediaError(
+      err,
+      "image",
+      getActiveGeminiImageModel()
+    );
+    return res.status(classified.httpStatus).json({
       success: false,
-      code: "image_proxy_failed",
-      error: "Gagal memuat visual saat ini.",
+      code: classified.code,
+      error: classified.userMessage,
+      ...(!IS_PRODUCTION ? { debugReason: classified.debugReason } : {}),
     });
   }
 });
@@ -3518,7 +3675,7 @@ app.post(
     const log = createLogger(requestId);
     const clientIp = getClientIp(req);
 
-    const { prompt } = req.body || {};
+    const { prompt, aspectRatio } = req.body || {};
     if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
       return res.status(400).json({
         success: false,
@@ -3526,6 +3683,13 @@ app.post(
         error: "Prompt untuk pembuatan gambar diperlukan.",
       });
     }
+
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableFinished) {
+        abortController.abort();
+      }
+    });
 
     try {
       const { user } = await resolveRequestUser(req, log);
@@ -3559,7 +3723,7 @@ app.post(
         }
       }
 
-      log.info(`Generating image for prompt: "${prompt.slice(0, 50)}..." from ip=${clientIp}`);
+      log.info(`Generating native Gemini image for prompt: "${prompt.slice(0, 50)}..." from ip=${clientIp}`);
       const routerOut = await runUnifiedMultilingualMediaRouter({
         userMessage: prompt,
         recentMessages: Array.isArray(req.body?.recentMessages) ? req.body.recentMessages : undefined,
@@ -3570,6 +3734,7 @@ app.post(
             ? req.body.lastMediaType
             : undefined,
         forcedMediaType: "image",
+        signal: abortController.signal,
       });
       if (routerOut.mediaType === "none") {
         res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -3585,6 +3750,8 @@ app.post(
 
       const result = await generateMediaImage(routerOut.mediaPrompt, {
         originalPrompt: prompt,
+        aspectRatio: typeof aspectRatio === "string" ? aspectRatio : undefined,
+        signal: abortController.signal,
       });
       let tokenSummary: TokenUsageSummary | null = null;
       if (user?.authenticated) {
@@ -3630,13 +3797,18 @@ app.post(
           : {}),
       });
     } catch (err: any) {
-      console.error("[/api/generate/image] Image generation failed:", err);
-      log.error("Image generation failed", err);
+      const classified = classifyAndLogGeminiMediaError(
+        err,
+        "image",
+        getActiveGeminiImageModel()
+      );
+      log.error("Image generation failed", classified.debugReason);
       res.setHeader("Content-Type", "application/json; charset=utf-8");
-      return res.status(500).json({
+      return res.status(classified.httpStatus).json({
         success: false,
-        code: "image_gen_failed",
-        error: "Gagal membuat gambar. Silakan coba lagi.",
+        code: classified.code,
+        error: classified.userMessage,
+        ...(!IS_PRODUCTION ? { debugReason: classified.debugReason } : {}),
       });
     }
   }
@@ -3651,7 +3823,7 @@ app.post(
     const log = createLogger(requestId);
     const clientIp = getClientIp(req);
 
-    const { prompt } = req.body || {};
+    const { prompt, aspectRatio } = req.body || {};
     if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
       return res.status(400).json({
         success: false,
@@ -3659,6 +3831,13 @@ app.post(
         error: "Prompt untuk pembuatan video diperlukan.",
       });
     }
+
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableFinished) {
+        abortController.abort();
+      }
+    });
 
     try {
       const { user } = await resolveRequestUser(req, log);
@@ -3692,7 +3871,7 @@ app.post(
         }
       }
 
-      log.info(`Generating video design for prompt: "${prompt.slice(0, 50)}..." from ip=${clientIp}`);
+      log.info(`Generating native Veo video for prompt: "${prompt.slice(0, 50)}..." from ip=${clientIp}`);
       const routerOut = await runUnifiedMultilingualMediaRouter({
         userMessage: prompt,
         recentMessages: Array.isArray(req.body?.recentMessages) ? req.body.recentMessages : undefined,
@@ -3703,6 +3882,7 @@ app.post(
             ? req.body.lastMediaType
             : undefined,
         forcedMediaType: "video",
+        signal: abortController.signal,
       });
       if (routerOut.mediaType === "none") {
         res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -3722,11 +3902,12 @@ app.post(
         randomUUID();
       const result = await generateMediaVideo(routerOut.mediaPrompt, {
         originalPrompt: prompt,
-        searchKeywords: routerOut.searchKeywords,
+        aspectRatio: typeof aspectRatio === "string" ? aspectRatio : undefined,
         jobId: boundJobId,
         messageId:
           (typeof req.body?.message_id === "string" && req.body.message_id.trim()) || boundJobId,
         userId: user?.id,
+        signal: abortController.signal,
       });
       let tokenSummary: TokenUsageSummary | null = null;
       if (user?.authenticated) {
@@ -3751,14 +3932,12 @@ app.post(
         videoUrl: result.videoUrl,
         mediaType: "video",
         mediaTitle: routerOut.mediaTitle,
-        operation_name: result.operationName,
         detectedLanguage: routerOut.detectedLanguage,
         assistantReply: routerOut.assistantReply,
         mediaPrompt: result.mediaPrompt,
         revisedPrompt: result.revisedPrompt,
         enhanced_prompt: result.enhancedPrompt,
         original_prompt: result.originalPrompt,
-        search_keywords: result.searchKeywords,
         provider: result.provider,
         message: result.message,
         ...(tokenSummary
@@ -3777,58 +3956,22 @@ app.post(
           : {}),
       });
     } catch (err: any) {
-      console.error("[/api/generate/video] Video generation failed:", err);
-      log.error("Video generation failed", err);
+      const classified = classifyAndLogGeminiMediaError(
+        err,
+        "video",
+        getActiveGeminiVideoModel()
+      );
+      log.error("Video generation failed", classified.debugReason);
       res.setHeader("Content-Type", "application/json; charset=utf-8");
-      return res.status(500).json({
+      return res.status(classified.httpStatus).json({
         success: false,
-        code: "video_gen_failed",
-        error: "Gagal memproses permintaan video.",
+        code: classified.code,
+        error: classified.userMessage,
+        ...(!IS_PRODUCTION ? { debugReason: classified.debugReason } : {}),
       });
     }
   }
 );
-
-// Async Video Job Polling Endpoint (strictly bound to jobId & messageId)
-app.get("/api/generate/video/status/:jobId", async (req: Request, res: Response) => {
-  const requestId = randomUUID().slice(0, 8);
-  const log = createLogger(requestId);
-  try {
-    const { user } = await resolveRequestUser(req, log);
-    const jobId = String(req.params.jobId || "").trim();
-    if (!jobId) {
-      return res.status(400).json({
-        success: false,
-        code: "job_id_required",
-        error: "Parameter jobId diperlukan.",
-      });
-    }
-    const job = await pollVideoJobById(jobId, user?.authenticated ? user.id : undefined);
-    if (!job) {
-      return res.status(404).json({
-        success: false,
-        code: "job_not_found",
-        error: "Status pekerjaan video tidak ditemukan.",
-      });
-    }
-    return res.status(200).json({
-      success: true,
-      jobId: job.jobId,
-      messageId: job.messageId,
-      chatId: job.chatId,
-      status: job.status,
-      videoUrl: job.videoUrl,
-      mediaPrompt: job.mediaPrompt,
-    });
-  } catch (err: any) {
-    log.error("GET /api/generate/video/status error", err);
-    return res.status(500).json({
-      success: false,
-      code: "video_status_failed",
-      error: "Gagal memeriksa status video.",
-    });
-  }
-});
 
 // Track in-flight streaming requests per chat so DELETE /api/chats/:id can abort background streams immediately (#2)
 const activeChatStreams = new Map<string, AbortController>();
@@ -6133,53 +6276,58 @@ app.post(
             ai_message_id: preGeneratedAiMsgId,
           });
         }
-      } else if (isImageRequest && routedMediaDecision && userContent) {
+      } else {
+        const executeChatImageGeneration = async (params: {
+        cleanPrompt: string;
+        aspectRatio?: string;
+        mediaTitle?: string;
+        detectedLang?: string;
+        assistantReply?: string;
+      }): Promise<boolean> => {
+        const lang = params.detectedLang || "id";
         log.info(
-          `STEP3 Media Router: IMAGE generation (lang=${routedMediaDecision.detectedLanguage}) title="${routedMediaDecision.mediaTitle}" mediaPrompt="${routedMediaDecision.mediaPrompt.slice(0, 70)}..."`
+          `STEP3 Native Gemini IMAGE generation (lang=${lang}, model=${getActiveGeminiImageModel()}) title="${
+            params.mediaTitle || ""
+          }" prompt="${params.cleanPrompt.slice(0, 70)}..."`
         );
-        modelUsed = "gemini-imagen-flux";
+        modelUsed = getActiveGeminiImageModel();
 
         if (wantsStream) {
           ensureSseStreamStarted();
           writeSseEvent({
             type: "status",
             mediaType: "image",
-            text: "Rendering visual...",
+            text: "Menyiapkan gambar...",
           });
         }
 
-        // Dispatch ONLY clean `mediaPrompt` to the image generator (never raw conversational text or assistantReply)
         resetWatchdog(REQUEST_WATCHDOG_MS);
         try {
-          const imgResult = await generateMediaImage(routedMediaDecision.mediaPrompt, {
-            originalPrompt: userContent,
+          const imgOut = await generateImageWithGemini(params.cleanPrompt, params.aspectRatio, {
+            signal,
           });
-          if (!imgResult?.url) {
-            throw new Error("Image generator returned an empty image URL.");
-          }
-          mediaPromptClean = imgResult.mediaPrompt || routedMediaDecision.mediaPrompt;
-          mediaRevisedPrompt = imgResult.revisedPrompt || mediaPromptClean;
-          mediaDetectedLanguage = routedMediaDecision.detectedLanguage;
+          mediaPromptClean = params.cleanPrompt;
+          mediaRevisedPrompt = params.cleanPrompt;
+          mediaDetectedLanguage = lang;
           mediaAssistantReply =
-            routedMediaDecision.assistantReply ||
-            buildLocalizedMediaFallbackReply(routedMediaDecision.detectedLanguage, "image", "ok");
-          mediaImageUrl = imgResult.url;
+            params.assistantReply || buildLocalizedMediaFallbackReply(lang, "image", "ok");
+          mediaImageUrl = imgOut.url;
           mediaResultType = "image";
 
           const cleanedSubj =
-            (routedMediaDecision.mediaTitle || "Visual Studio")
+            (params.mediaTitle || "Visual")
               .replace(/[\r\n\[\]]+/g, " ")
               .trim()
-              .slice(0, 80) || "Visual Studio";
+              .slice(0, 80) || "Visual";
           mediaResultTitle = cleanedSubj;
 
-          aiResponseText = `${mediaAssistantReply}\n\n![${cleanedSubj}](${imgResult.url})`;
+          aiResponseText = `${mediaAssistantReply}\n\n![${cleanedSubj}](${imgOut.url})`;
 
           chatMediaContextMap.set(trimmedChatId, {
             lastMediaType: "image",
             lastMediaPrompt: mediaPromptClean,
             detectedLanguage: mediaDetectedLanguage,
-            lastMediaUrl: imgResult.url,
+            lastMediaUrl: imgOut.url.startsWith("data:") ? undefined : imgOut.url,
             messageId: preGeneratedAiMsgId,
             updatedAt: Date.now(),
           });
@@ -6188,8 +6336,131 @@ app.post(
             writeSseEvent({
               type: "image",
               mediaType: "image",
-              imageUrl: imgResult.url,
-              url: imgResult.url,
+              imageUrl: imgOut.url,
+              url: imgOut.url,
+              mediaTitle: cleanedSubj,
+              mediaPrompt: mediaPromptClean,
+              revisedPrompt: mediaRevisedPrompt,
+              detectedLanguage: mediaDetectedLanguage,
+              assistantReply: mediaAssistantReply,
+              ai_message_id: preGeneratedAiMsgId,
+              message_id: preGeneratedAiMsgId,
+            });
+            writeSseEvent({
+              type: "chunk",
+              text: imgOut.url.startsWith("data:") ? mediaAssistantReply : aiResponseText,
+              imageUrl: imgOut.url,
+              mediaType: "image",
+              mediaTitle: cleanedSubj,
+              mediaPrompt: mediaPromptClean,
+              revisedPrompt: mediaRevisedPrompt,
+              detectedLanguage: mediaDetectedLanguage,
+              assistantReply: mediaAssistantReply,
+              ai_message_id: preGeneratedAiMsgId,
+            });
+          }
+          return true;
+        } catch (mediaErr: any) {
+          const classified = classifyAndLogGeminiMediaError(
+            mediaErr,
+            "image",
+            getActiveGeminiImageModel()
+          );
+          log.error("STEP3 IMAGE generation failed", classified.debugReason);
+          sendJson(classified.httpStatus, {
+            success: false,
+            code: classified.code,
+            error: classified.userMessage,
+            ...(!IS_PRODUCTION ? { debugReason: classified.debugReason } : {}),
+          });
+          return false;
+        }
+      };
+
+      const executeChatVideoGeneration = async (params: {
+        cleanPrompt: string;
+        aspectRatio?: string;
+        mediaTitle?: string;
+        detectedLang?: string;
+        assistantReply?: string;
+      }): Promise<boolean> => {
+        const lang = params.detectedLang || "id";
+        log.info(
+          `STEP3 Native Gemini Veo VIDEO generation (lang=${lang}, model=${getActiveGeminiVideoModel()}) prompt="${params.cleanPrompt.slice(
+            0,
+            70
+          )}..."`
+        );
+        modelUsed = getActiveGeminiVideoModel();
+        mediaVideoJobId = preGeneratedAiMsgId;
+
+        if (wantsStream) {
+          ensureSseStreamStarted();
+          writeSseEvent({
+            type: "status",
+            mediaType: "video",
+            progress: 8,
+            text: "Memulai perenderan video...",
+          });
+        }
+
+        // Allow up to 3.5 minutes watchdog headroom for Veo polling, extended on each poll tick
+        resetWatchdog(210_000);
+        try {
+          const videoOut = await generateVideoWithGemini(
+            params.cleanPrompt,
+            params.aspectRatio,
+            (progressInfo) => {
+              resetWatchdog(STREAM_WATCHDOG_EXTENSION_MS);
+              if (wantsStream && sseStarted && !res.writableEnded && !clientDisconnected) {
+                try {
+                  res.write(": veo-poll-heartbeat\n\n");
+                  flushSseSocket();
+                } catch {}
+                writeSseEvent({
+                  type: "status",
+                  mediaType: "video",
+                  progress: progressInfo.percent,
+                  text: progressInfo.message,
+                });
+              }
+            },
+            { signal }
+          );
+
+          const videoUrl = videoOut.url.trim();
+          mediaPromptClean = params.cleanPrompt;
+          mediaRevisedPrompt = params.cleanPrompt;
+          mediaDetectedLanguage = lang;
+          mediaVideoUrl = videoUrl;
+          mediaResultType = "video";
+
+          const cleanedSubj =
+            (params.mediaTitle || "Video")
+              .replace(/[\r\n\[\]]+/g, " ")
+              .trim()
+              .slice(0, 80) || "Video";
+          mediaResultTitle = cleanedSubj;
+          mediaAssistantReply =
+            params.assistantReply || buildLocalizedMediaFallbackReply(lang, "video", "ok");
+          aiResponseText = `${mediaAssistantReply}\n\n![video:${cleanedSubj}](${videoUrl})`;
+
+          chatMediaContextMap.set(trimmedChatId, {
+            lastMediaType: "video",
+            lastMediaPrompt: mediaPromptClean,
+            detectedLanguage: mediaDetectedLanguage,
+            lastMediaUrl: videoUrl,
+            messageId: preGeneratedAiMsgId,
+            updatedAt: Date.now(),
+          });
+
+          if (wantsStream) {
+            writeSseEvent({
+              type: "video",
+              mediaType: "video",
+              videoUrl,
+              url: videoUrl,
+              jobId: mediaVideoJobId,
               mediaTitle: cleanedSubj,
               mediaPrompt: mediaPromptClean,
               revisedPrompt: mediaRevisedPrompt,
@@ -6201,8 +6472,9 @@ app.post(
             writeSseEvent({
               type: "chunk",
               text: aiResponseText,
-              imageUrl: imgResult.url,
-              mediaType: "image",
+              videoUrl,
+              jobId: mediaVideoJobId,
+              mediaType: "video",
               mediaTitle: cleanedSubj,
               mediaPrompt: mediaPromptClean,
               revisedPrompt: mediaRevisedPrompt,
@@ -6211,189 +6483,65 @@ app.post(
               ai_message_id: preGeneratedAiMsgId,
             });
           }
+          return true;
         } catch (mediaErr: any) {
-          console.error("[POST /api/chats/message] generateMediaImage failed:", mediaErr);
-          log.error("STEP3 IMAGE generation failed", mediaErr);
-          return sendJson(502, {
+          const classified = classifyAndLogGeminiMediaError(
+            mediaErr,
+            "video",
+            getActiveGeminiVideoModel()
+          );
+          log.error("STEP3 VIDEO generation failed", classified.debugReason);
+          sendJson(classified.httpStatus, {
             success: false,
-            code: "image_gen_failed",
-            error: buildLocalizedMediaFallbackReply(
-              routedMediaDecision.detectedLanguage,
-              "image",
-              "error"
-            ),
+            code: classified.code,
+            error: classified.userMessage,
+            ...(!IS_PRODUCTION ? { debugReason: classified.debugReason } : {}),
           });
+          return false;
         }
+      };
+
+      if (isImageRequest && routedMediaDecision && userContent) {
+        const ok = await executeChatImageGeneration({
+          cleanPrompt: routedMediaDecision.mediaPrompt,
+          mediaTitle: routedMediaDecision.mediaTitle,
+          detectedLang: routedMediaDecision.detectedLanguage,
+          assistantReply: routedMediaDecision.assistantReply,
+        });
+        if (!ok) return;
       } else if (isVideoRequest && routedMediaDecision && userContent) {
-        log.info(
-          `STEP3 Media Router: VIDEO generation (lang=${routedMediaDecision.detectedLanguage}) mediaPrompt="${routedMediaDecision.mediaPrompt.slice(0, 70)}..." keywords="${routedMediaDecision.searchKeywords}"`
-        );
-        modelUsed = "axioma-video-engine";
-
-        if (wantsStream) {
-          ensureSseStreamStarted();
-          writeSseEvent({
-            type: "status",
-            mediaType: "video",
-            text: "Rendering video...",
-          });
-        }
-
-        // Dispatch ONLY clean `mediaPrompt` (Veo 2) and concise `searchKeywords` (Stock APIs), bound to preGeneratedAiMsgId
-        resetWatchdog(REQUEST_WATCHDOG_MS);
-        try {
-          const videoResult = await generateMediaVideo(routedMediaDecision.mediaPrompt, {
-            originalPrompt: userContent,
-            searchKeywords: routedMediaDecision.searchKeywords,
-            jobId: preGeneratedAiMsgId,
-            messageId: preGeneratedAiMsgId,
-            chatId: trimmedChatId,
-            userId: user.id,
-            excludeVideoUrl: priorMediaCtx?.lastMediaUrl,
-          });
-          const videoUrl = videoResult?.videoUrl?.trim() || "";
-          mediaPromptClean = videoResult?.mediaPrompt || routedMediaDecision.mediaPrompt;
-          mediaRevisedPrompt = videoResult?.revisedPrompt || mediaPromptClean;
-          mediaDetectedLanguage = routedMediaDecision.detectedLanguage;
-          mediaVideoJobId = videoResult?.jobId || preGeneratedAiMsgId;
-
-          const cleanedSubj =
-            (routedMediaDecision.mediaTitle || "Video Visual")
-              .replace(/[\r\n\[\]]+/g, " ")
-              .trim()
-              .slice(0, 80) || "Video Visual";
-
-          if (videoUrl) {
-            mediaVideoUrl = videoUrl;
-            mediaResultType = "video";
-            mediaResultTitle = cleanedSubj;
-            mediaAssistantReply =
-              routedMediaDecision.assistantReply ||
-              buildLocalizedMediaFallbackReply(routedMediaDecision.detectedLanguage, "video", "ok");
-            aiResponseText = `${mediaAssistantReply}\n\n![video:${cleanedSubj}](${videoUrl})`;
-
-            chatMediaContextMap.set(trimmedChatId, {
-              lastMediaType: "video",
-              lastMediaPrompt: mediaPromptClean,
-              detectedLanguage: mediaDetectedLanguage,
-              lastMediaUrl: videoUrl,
-              messageId: preGeneratedAiMsgId,
-              updatedAt: Date.now(),
-            });
-
-            if (wantsStream) {
-              writeSseEvent({
-                type: "video",
-                mediaType: "video",
-                videoUrl,
-                url: videoUrl,
-                jobId: mediaVideoJobId,
-                mediaTitle: cleanedSubj,
-                mediaPrompt: mediaPromptClean,
-                revisedPrompt: mediaRevisedPrompt,
-                detectedLanguage: mediaDetectedLanguage,
-                assistantReply: mediaAssistantReply,
-                ai_message_id: preGeneratedAiMsgId,
-                message_id: preGeneratedAiMsgId,
-              });
-              writeSseEvent({
-                type: "chunk",
-                text: aiResponseText,
-                videoUrl,
-                jobId: mediaVideoJobId,
-                mediaType: "video",
-                mediaTitle: cleanedSubj,
-                mediaPrompt: mediaPromptClean,
-                revisedPrompt: mediaRevisedPrompt,
-                detectedLanguage: mediaDetectedLanguage,
-                assistantReply: mediaAssistantReply,
-                ai_message_id: preGeneratedAiMsgId,
-              });
-            }
-          } else if (videoResult?.status === "pending" && videoResult.operationName) {
-            mediaResultType = "video";
-            mediaResultTitle = cleanedSubj;
-            mediaAssistantReply =
-              routedMediaDecision.assistantReply ||
-              buildLocalizedMediaFallbackReply(routedMediaDecision.detectedLanguage, "video", "ok");
-            aiResponseText = mediaAssistantReply;
-
-            chatMediaContextMap.set(trimmedChatId, {
-              lastMediaType: "video",
-              lastMediaPrompt: mediaPromptClean,
-              detectedLanguage: mediaDetectedLanguage,
-              messageId: preGeneratedAiMsgId,
-              updatedAt: Date.now(),
-            });
-
-            if (wantsStream) {
-              writeSseEvent({
-                type: "video",
-                status: "pending",
-                mediaType: "video",
-                jobId: mediaVideoJobId,
-                operationName: videoResult.operationName,
-                mediaTitle: cleanedSubj,
-                mediaPrompt: mediaPromptClean,
-                revisedPrompt: mediaRevisedPrompt,
-                detectedLanguage: mediaDetectedLanguage,
-                assistantReply: mediaAssistantReply,
-                ai_message_id: preGeneratedAiMsgId,
-                message_id: preGeneratedAiMsgId,
-              });
-              writeSseEvent({
-                type: "chunk",
-                text: aiResponseText,
-                jobId: mediaVideoJobId,
-                mediaType: "video",
-                mediaPrompt: mediaPromptClean,
-                revisedPrompt: mediaRevisedPrompt,
-                detectedLanguage: mediaDetectedLanguage,
-                ai_message_id: preGeneratedAiMsgId,
-              });
-            }
-          } else {
-            aiResponseText = buildLocalizedMediaFallbackReply(
-              routedMediaDecision.detectedLanguage,
-              "video",
-              "video_not_found"
-            );
-            if (wantsStream) {
-              writeSseEvent({
-                type: "chunk",
-                text: aiResponseText,
-                detectedLanguage: mediaDetectedLanguage,
-                ai_message_id: preGeneratedAiMsgId,
-              });
-            }
-          }
-        } catch (mediaErr: any) {
-          console.error("[POST /api/chats/message] generateMediaVideo failed:", mediaErr);
-          log.error("STEP3 VIDEO generation failed", mediaErr);
-          return sendJson(502, {
-            success: false,
-            code: "video_gen_failed",
-            error: buildLocalizedMediaFallbackReply(
-              routedMediaDecision.detectedLanguage,
-              "video",
-              "error"
-            ),
-          });
-        }
+        const ok = await executeChatVideoGeneration({
+          cleanPrompt: routedMediaDecision.mediaPrompt,
+          mediaTitle: routedMediaDecision.mediaTitle,
+          detectedLang: routedMediaDecision.detectedLanguage,
+          assistantReply: routedMediaDecision.assistantReply,
+        });
+        if (!ok) return;
       } else {
         try {
           const voiceInstruction = req.body?.voice_mode
             ? "MODE PERCAKAPAN SUARA (VOICE MODE): Anda sedang berbicara secara lisan langsung dengan pengguna dalam percakapan suara dua arah. Jawab dengan gaya bahasa lisan yang natural sesuai ATURAN BAHASA dan ATURAN GAYA BICARA (TONE) yang berlaku, hangat, langsung ke inti, dan ringkas (2–4 kalimat per giliran). DILARANG KERAS menggunakan format markdown (seperti *, **, #, `), poin angka/bullet, emotikon berlebihan, blok kode panjang, URL, atau tabel, karena jawaban ini akan langsung disuarakan dengan Text-To-Speech."
             : undefined;
-          const combinedSystemInstruction = voiceInstruction
-            ? `${dynamicSystemInstruction}\n\n${voiceInstruction}`
-            : dynamicSystemInstruction;
+          const priorMediaHint =
+            priorMediaCtx && !hasAttachment && !req.body?.voice_mode
+              ? `\n\nKONTEKS MEDIA SEBELUMNYA: Jenis="${priorMediaCtx.lastMediaType}", Prompt="${priorMediaCtx.lastMediaPrompt}". Jika pengguna meminta variasi, perubahan gaya, atau perubahan latar dari media ini, panggil tool \`${
+                  priorMediaCtx.lastMediaType === "video" ? "generate_video" : "generate_image"
+                }\` dengan menggabungkan subjek utama tersebut dan revisi baru pengguna.`
+              : "";
+          const combinedSystemInstruction = `${
+            voiceInstruction
+              ? `${dynamicSystemInstruction}\n\n${voiceInstruction}`
+              : dynamicSystemInstruction
+          }${priorMediaHint}`;
+          const chatTools =
+            !hasAttachment && !req.body?.voice_mode ? GEMINI_MEDIA_TOOLS : undefined;
 
+          let result;
           if (wantsStream) {
             // Send anti-buffering SSE headers, 2 KB proxy preamble, & meta event immediately (#1)
             ensureSseStreamStarted();
 
-            const result = await generateWithFallbackAndRetry(
+            result = await generateWithFallbackAndRetry(
               geminiContents,
               signal,
               log,
@@ -6409,20 +6557,11 @@ app.post(
               {
                 customChain: routedModel.modelChain,
                 thinkingMode,
+                tools: chatTools,
               }
             );
-            aiResponseText = result.text;
-            modelUsed = result.modelUsed;
-            aiMeasuredTokenUsage = result.usage;
-            stageTimings.ai_model_used = result.modelUsed;
-            stageTimings.ai_fallback_count = result.fallbackCount;
-            stageTimings.ai_fallback_overhead_ms = result.fallbackOverheadMs;
-            stageTimings.ai_first_chunk_ms = result.firstChunkMs;
-            stageTimings.ai_stream_ms = result.streamMs;
-            stageTimings.ai_total_ms = result.totalAiMs;
-            stageTimings.ai_attempts = result.attempts;
           } else {
-            const result = await generateWithFallbackAndRetry(
+            result = await generateWithFallbackAndRetry(
               geminiContents,
               signal,
               log,
@@ -6432,19 +6571,74 @@ app.post(
               {
                 customChain: routedModel.modelChain,
                 thinkingMode,
+                tools: chatTools,
               }
             );
+          }
+
+          // Auto-trigger via Gemini Function Calling (`generate_image` or `generate_video`)
+          if (result.mediaToolCall) {
+            const toolArgs = result.mediaToolCall.args || {};
+            const toolPrompt =
+              typeof toolArgs.prompt === "string" && toolArgs.prompt.trim()
+                ? toolArgs.prompt.trim()
+                : userContent;
+            const toolAspectRatio =
+              typeof toolArgs.aspectRatio === "string" ? toolArgs.aspectRatio.trim() : undefined;
+            const toolTitle =
+              typeof toolArgs.mediaTitle === "string" ? toolArgs.mediaTitle.trim() : undefined;
+            const toolReply =
+              typeof toolArgs.assistantReply === "string"
+                ? toolArgs.assistantReply.trim()
+                : result.text.trim() || undefined;
+
+            if (!isGuestMode && user.authenticated && preflightQuota) {
+              activeQuotaModelKey = "media";
+              const fnQuotaCheck = checkTokenQuotaPreFlight(preflightQuota, {
+                modelKey: "media",
+                requiredTokens: MEDIA_TOKEN_COST,
+              });
+              if (!fnQuotaCheck.allowed) {
+                return sendJson(429, {
+                  success: false,
+                  code: "QUOTA_EXCEEDED",
+                  error: "Kuota token harian Anda telah habis.",
+                });
+              }
+            }
+
+            if (result.mediaToolCall.name === "generate_image") {
+              const ok = await executeChatImageGeneration({
+                cleanPrompt: toolPrompt,
+                aspectRatio: toolAspectRatio,
+                mediaTitle: toolTitle,
+                detectedLang: language === "auto" ? "id" : language,
+                assistantReply: toolReply,
+              });
+              if (!ok) return;
+            } else if (result.mediaToolCall.name === "generate_video") {
+              const ok = await executeChatVideoGeneration({
+                cleanPrompt: toolPrompt,
+                aspectRatio: toolAspectRatio,
+                mediaTitle: toolTitle,
+                detectedLang: language === "auto" ? "id" : language,
+                assistantReply: toolReply,
+              });
+              if (!ok) return;
+            }
+          } else {
             aiResponseText = result.text;
             modelUsed = result.modelUsed;
             aiMeasuredTokenUsage = result.usage;
-            stageTimings.ai_model_used = result.modelUsed;
-            stageTimings.ai_fallback_count = result.fallbackCount;
-            stageTimings.ai_fallback_overhead_ms = result.fallbackOverheadMs;
-            stageTimings.ai_first_chunk_ms = result.firstChunkMs;
-            stageTimings.ai_stream_ms = result.streamMs;
-            stageTimings.ai_total_ms = result.totalAiMs;
-            stageTimings.ai_attempts = result.attempts;
           }
+
+          stageTimings.ai_model_used = modelUsed;
+          stageTimings.ai_fallback_count = result.fallbackCount;
+          stageTimings.ai_fallback_overhead_ms = result.fallbackOverheadMs;
+          stageTimings.ai_first_chunk_ms = result.firstChunkMs;
+          stageTimings.ai_stream_ms = result.streamMs;
+          stageTimings.ai_total_ms = result.totalAiMs;
+          stageTimings.ai_attempts = result.attempts;
         } catch (aiError: any) {
           console.error("[SSE_ERROR]", aiError);
           const partial = (
@@ -6512,6 +6706,7 @@ app.post(
             });
           }
           throw aiError;
+        }
         }
       }
 
