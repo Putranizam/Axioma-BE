@@ -1,5 +1,5 @@
 import dotenv from "dotenv";
-dotenv.config();
+dotenv.config({ override: true });
 
 import { randomUUID, createHash } from "crypto";
 import fs from "fs";
@@ -50,6 +50,8 @@ import {
 } from "./geminiModels";
 import {
   bindMediaSupabaseClient,
+  generateActiveImage,
+  generateImageWithCloudflare,
   generateImageWithGemini,
   generateVideoWithGemini,
   generateMediaImage,
@@ -59,8 +61,13 @@ import {
   GEMINI_MEDIA_TOOLS,
   GeminiMediaError,
   classifyAndLogGeminiMediaError,
+  getActiveImageModelName,
   getActiveGeminiImageModel,
   getActiveGeminiVideoModel,
+  isVideoGenerationEnabled,
+  VIDEO_DISABLED_USER_MESSAGE,
+  checkGuestDailyImageQuota,
+  recordGuestDailyImageUsage,
 } from "./mediaGen";
 import { detectDirectMediaIntent } from "./utils/mediaIntentDetector";
 import { buildStrictVisualPrompt } from "./utils/strictVisualPrompt";
@@ -3655,7 +3662,7 @@ app.get("/api/image", async (req: Request, res: Response) => {
     const classified = classifyAndLogGeminiMediaError(
       err,
       "image",
-      getActiveGeminiImageModel()
+      getActiveImageModelName()
     );
     return res.status(classified.httpStatus).json({
       success: false,
@@ -3721,9 +3728,19 @@ app.post(
             resetAt: quotaCheck.resetAt,
           });
         }
+      } else {
+        const guestQuota = checkGuestDailyImageQuota(clientIp || user?.id || "guest");
+        if (!guestQuota.allowed) {
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          return res.status(429).json({
+            success: false,
+            code: "guest_image_limit",
+            error: `Batas pembuatan gambar mode tamu (${guestQuota.limit} gambar per hari) telah tercapai. Silakan masuk ke akun Anda untuk melanjutkan.`,
+          });
+        }
       }
 
-      log.info(`Generating native Gemini image for prompt: "${prompt.slice(0, 50)}..." from ip=${clientIp}`);
+      log.info(`Generating image (${getActiveImageModelName()}) for prompt: "${prompt.slice(0, 50)}..." from ip=${clientIp}`);
       const routerOut = await runUnifiedMultilingualMediaRouter({
         userMessage: prompt,
         recentMessages: Array.isArray(req.body?.recentMessages) ? req.body.recentMessages : undefined,
@@ -3753,6 +3770,9 @@ app.post(
         aspectRatio: typeof aspectRatio === "string" ? aspectRatio : undefined,
         signal: abortController.signal,
       });
+      if (!user?.authenticated) {
+        recordGuestDailyImageUsage(clientIp || user?.id || "guest");
+      }
       let tokenSummary: TokenUsageSummary | null = null;
       if (user?.authenticated) {
         const promptEst = Math.min(MEDIA_TOKEN_COST, estimateTokenCountFromChars(prompt.length));
@@ -3800,7 +3820,7 @@ app.post(
       const classified = classifyAndLogGeminiMediaError(
         err,
         "image",
-        getActiveGeminiImageModel()
+        getActiveImageModelName()
       );
       log.error("Image generation failed", classified.debugReason);
       res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -3829,6 +3849,18 @@ app.post(
         success: false,
         code: "prompt_required",
         error: "Prompt untuk pembuatan video diperlukan.",
+      });
+    }
+
+    if (!isVideoGenerationEnabled()) {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      return res.status(200).json({
+        success: true,
+        mediaType: "none",
+        videoDisabled: true,
+        assistantReply: VIDEO_DISABLED_USER_MESSAGE,
+        data: VIDEO_DISABLED_USER_MESSAGE,
+        message: VIDEO_DISABLED_USER_MESSAGE,
       });
     }
 
@@ -6285,12 +6317,25 @@ app.post(
         assistantReply?: string;
       }): Promise<boolean> => {
         const lang = params.detectedLang || "id";
+        if (isGuestMode || !user.authenticated) {
+          const guestQuota = checkGuestDailyImageQuota(clientIp || user.id || "guest");
+          if (!guestQuota.allowed) {
+            sendJson(429, {
+              success: false,
+              code: "guest_image_limit",
+              error: `Batas pembuatan gambar mode tamu (${guestQuota.limit} gambar per hari) telah tercapai. Silakan masuk ke akun Anda untuk melanjutkan.`,
+            });
+            return false;
+          }
+        }
+
+        const activeImgModel = getActiveImageModelName();
         log.info(
-          `STEP3 Native Gemini IMAGE generation (lang=${lang}, model=${getActiveGeminiImageModel()}) title="${
+          `STEP3 IMAGE generation (lang=${lang}, model=${activeImgModel}) title="${
             params.mediaTitle || ""
           }" prompt="${params.cleanPrompt.slice(0, 70)}..."`
         );
-        modelUsed = getActiveGeminiImageModel();
+        modelUsed = activeImgModel;
 
         if (wantsStream) {
           ensureSseStreamStarted();
@@ -6303,9 +6348,12 @@ app.post(
 
         resetWatchdog(REQUEST_WATCHDOG_MS);
         try {
-          const imgOut = await generateImageWithGemini(params.cleanPrompt, params.aspectRatio, {
+          const imgOut = await generateActiveImage(params.cleanPrompt, params.aspectRatio, {
             signal,
           });
+          if (isGuestMode || !user.authenticated) {
+            recordGuestDailyImageUsage(clientIp || user.id || "guest");
+          }
           mediaPromptClean = params.cleanPrompt;
           mediaRevisedPrompt = params.cleanPrompt;
           mediaDetectedLanguage = lang;
@@ -6364,7 +6412,7 @@ app.post(
           const classified = classifyAndLogGeminiMediaError(
             mediaErr,
             "image",
-            getActiveGeminiImageModel()
+            activeImgModel
           );
           log.error("STEP3 IMAGE generation failed", classified.debugReason);
           sendJson(classified.httpStatus, {
@@ -6385,6 +6433,28 @@ app.post(
         assistantReply?: string;
       }): Promise<boolean> => {
         const lang = params.detectedLang || "id";
+
+        if (!isVideoGenerationEnabled()) {
+          log.info("STEP3 Video generation disabled via VIDEO_GENERATION_ENABLED !== true; returning friendly notice");
+          activeQuotaModelKey = resolveQuotaModelKey({
+            agentId: agentProfile.id,
+            engineMode: (req.body as any)?.engine_mode,
+            isMedia: false,
+          });
+          aiResponseText = VIDEO_DISABLED_USER_MESSAGE;
+          mediaDetectedLanguage = lang;
+          if (wantsStream) {
+            ensureSseStreamStarted();
+            streamedTextSoFar = aiResponseText;
+            writeSseEvent({
+              type: "chunk",
+              text: aiResponseText,
+              detectedLanguage: mediaDetectedLanguage,
+              ai_message_id: preGeneratedAiMsgId,
+            });
+          }
+          return true;
+        }
         log.info(
           `STEP3 Native Gemini Veo VIDEO generation (lang=${lang}, model=${getActiveGeminiVideoModel()}) prompt="${params.cleanPrompt.slice(
             0,

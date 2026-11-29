@@ -23,8 +23,89 @@ export const VIDEO_MODEL = (
   process.env.GEMINI_VIDEO_MODEL || "veo-2.0-generate-001"
 ).trim();
 
+export const NEUTRAL_MEDIA_ERROR_MESSAGE =
+  "Layanan pembuatan media sedang tidak tersedia sementara. Silakan coba lagi beberapa saat nanti.";
+
+export const VIDEO_DISABLED_USER_MESSAGE =
+  "Fitur pembuatan video sedang dalam tahap pengembangan terbatas dan akan segera tersedia. Saat ini kamu sudah bisa membuat gambar otomatis langsung dari chat.";
+
 export function getActiveGeminiImageModel(): string {
   return (process.env.GEMINI_IMAGE_MODEL || IMAGE_MODEL || "gemini-2.5-flash-image").trim();
+}
+
+export function getActiveCloudflareImageModel(): string {
+  return (
+    process.env.CLOUDFLARE_IMAGE_MODEL || "@cf/black-forest-labs/flux-1-schnell"
+  ).trim();
+}
+
+export function resolveActiveImageProvider(): "cloudflare" | "gemini" {
+  const explicit = (process.env.IMAGE_PROVIDER || "").trim().toLowerCase();
+  if (explicit === "gemini") return "gemini";
+  if (explicit === "cloudflare") return "cloudflare";
+  const hasCfCreds = Boolean(
+    (process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() &&
+      (process.env.CLOUDFLARE_API_TOKEN || "").trim()
+  );
+  return hasCfCreds ? "cloudflare" : "gemini";
+}
+
+export function getActiveImageModelName(): string {
+  return resolveActiveImageProvider() === "cloudflare"
+    ? getActiveCloudflareImageModel()
+    : getActiveGeminiImageModel();
+}
+
+export function isVideoGenerationEnabled(): boolean {
+  return (process.env.VIDEO_GENERATION_ENABLED || "").trim().toLowerCase() === "true";
+}
+
+export function getGuestImageDailyLimit(): number {
+  const parsed = Number.parseInt((process.env.GUEST_IMAGE_DAILY_LIMIT || "").trim(), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 5;
+}
+
+const guestDailyImageUsageMap = new Map<string, number>();
+
+function currentUtcDateKey(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+export function checkGuestDailyImageQuota(guestIdOrIp: string): {
+  allowed: boolean;
+  limit: number;
+  used: number;
+} {
+  const limit = getGuestImageDailyLimit();
+  const dateKey = currentUtcDateKey();
+  for (const key of guestDailyImageUsageMap.keys()) {
+    if (!key.startsWith(`${dateKey}::`)) {
+      guestDailyImageUsageMap.delete(key);
+    }
+  }
+  const compositeKey = `${dateKey}::${(guestIdOrIp || "guest").trim()}`;
+  const used = guestDailyImageUsageMap.get(compositeKey) || 0;
+  return {
+    allowed: used < limit,
+    limit,
+    used,
+  };
+}
+
+export function recordGuestDailyImageUsage(guestIdOrIp: string): void {
+  const dateKey = currentUtcDateKey();
+  const compositeKey = `${dateKey}::${(guestIdOrIp || "guest").trim()}`;
+  const prev = guestDailyImageUsageMap.get(compositeKey) || 0;
+  guestDailyImageUsageMap.set(compositeKey, prev + 1);
+}
+
+export function sanitizeMediaSecretString(rawMessage: unknown): string {
+  let cleaned = sanitizeGeminiErrorMessage(rawMessage);
+  const cfToken = (process.env.CLOUDFLARE_API_TOKEN || "").trim();
+  if (cfToken && cfToken.length > 6) {
+    cleaned = cleaned.split(cfToken).join("[REDACTED_CF_TOKEN]");
+  }
+  return cleaned.replace(/cfut_[A-Za-z0-9_-]{8,}/g, "[REDACTED_CF_TOKEN]");
 }
 
 export function getActiveGeminiVideoModel(): string {
@@ -183,7 +264,7 @@ export class GeminiMediaError extends Error {
     this.httpStatus = params.httpStatus;
     this.mediaType = params.mediaType;
     this.userMessage = params.userMessage;
-    this.debugReason = sanitizeGeminiErrorMessage(params.debugReason);
+    this.debugReason = sanitizeMediaSecretString(params.debugReason);
   }
 }
 
@@ -198,8 +279,10 @@ export function classifyAndLogGeminiMediaError(
 
   const rawStatus = err?.status ?? err?.statusCode;
   const status = typeof rawStatus === "number" ? rawStatus : undefined;
-  const sanitizedMsg = sanitizeGeminiErrorMessage(err?.message || String(err || "Unknown error"));
-  const detailsStr = err?.errorDetails ? sanitizeGeminiErrorMessage(JSON.stringify(err.errorDetails)) : undefined;
+  const sanitizedMsg = sanitizeMediaSecretString(err?.message || String(err || "Unknown error"));
+  const detailsStr = err?.errorDetails
+    ? sanitizeMediaSecretString(JSON.stringify(err.errorDetails))
+    : undefined;
 
   console.error("[GeminiMediaError]", {
     mediaType,
@@ -252,10 +335,11 @@ export function classifyAndLogGeminiMediaError(
     });
   }
 
-  const isBillingOrQuotaOrTier =
+  const isUnavailableOrQuota =
     status === 429 ||
     status === 403 ||
     status === 402 ||
+    status === 404 ||
     combinedLower.includes("quota") ||
     combinedLower.includes("billing") ||
     combinedLower.includes("billed") ||
@@ -269,31 +353,13 @@ export function classifyAndLogGeminiMediaError(
     combinedLower.includes("is not found for api version") ||
     combinedLower.includes("is not supported for predictlongrunning") ||
     combinedLower.includes("not available") ||
-    combinedLower.includes("allowlist") ||
-    (status === 400 &&
-      (combinedLower.includes("billed") ||
-        combinedLower.includes("paid") ||
-        combinedLower.includes("tier") ||
-        combinedLower.includes("not enabled")));
-
-  if (isBillingOrQuotaOrTier || status === 404) {
-    return new GeminiMediaError({
-      code: "media_billing_or_quota",
-      httpStatus: status === 429 ? 429 : 403,
-      mediaType,
-      userMessage: `Layanan pembuatan ${labelId} memerlukan aktivasi billing atau kuota API sudah mencapai batas.`,
-      debugReason: sanitizedMsg,
-    });
-  }
+    combinedLower.includes("allowlist");
 
   return new GeminiMediaError({
-    code: "media_gen_failed",
-    httpStatus: status && status >= 400 && status < 600 ? status : 502,
+    code: isUnavailableOrQuota ? "media_billing_or_quota" : "media_gen_failed",
+    httpStatus: status === 429 ? 429 : status && status >= 400 && status < 600 ? status : 502,
     mediaType,
-    userMessage:
-      status === 400
-        ? `Permintaan pembuatan ${labelId} tidak didukung oleh konfigurasi model "${modelName}" saat ini.`
-        : `Gagal membuat ${labelId} melalui layanan Gemini saat ini. Silakan coba lagi beberapa saat.`,
+    userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
     debugReason: sanitizedMsg,
   });
 }
@@ -1049,12 +1115,245 @@ export async function generateVideoWithGemini(
 }
 
 // ============================================================================
+// 1b. Cloudflare Workers AI Image Generation (`generateImageWithCloudflare`)
+// ============================================================================
+
+/**
+ * Generates a watermark-free image via Cloudflare Workers AI (`@cf/black-forest-labs/flux-1-schnell` by default):
+ * - Reads `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and `CLOUDFLARE_IMAGE_MODEL` strictly from `process.env` with `.trim()`.
+ * - Supports both `application/json` (`data.result.image` base64) and binary `image/*` responses.
+ * - Uploads image buffer to Supabase Storage (`images/<timestamp>-<uuid>.jpg`) and falls back to `data:${mimeType};base64,${base64}` if storage fails.
+ */
+export async function generateImageWithCloudflare(
+  prompt: string,
+  aspectRatio?: string,
+  options?: { signal?: AbortSignal }
+): Promise<NativeGeminiImageOutput> {
+  const cleanPrompt = sanitizeCleanMediaPrompt(prompt);
+  if (!cleanPrompt) {
+    throw new GeminiMediaError({
+      code: "media_gen_failed",
+      httpStatus: 400,
+      mediaType: "image",
+      userMessage: "Deskripsi objek gambar tidak boleh kosong.",
+      debugReason: "Empty image prompt",
+    });
+  }
+
+  const accountId = (process.env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+  const apiToken = (process.env.CLOUDFLARE_API_TOKEN || "").trim();
+  const model = getActiveCloudflareImageModel();
+  const resolvedRatio = normalizeImageAspectRatio(aspectRatio, cleanPrompt);
+
+  if (!accountId || !apiToken) {
+    console.error("[CloudflareImageError]", {
+      model,
+      status: 500,
+      message: "Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN in environment.",
+    });
+    throw new GeminiMediaError({
+      code: "media_gen_failed",
+      httpStatus: 503,
+      mediaType: "image",
+      userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
+      debugReason: "Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN",
+    });
+  }
+
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`;
+  const isFluxModel = model.toLowerCase().includes("flux");
+  const requestBody = isFluxModel ? { prompt: cleanPrompt, steps: 4 } : { prompt: cleanPrompt };
+
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  options?.signal?.addEventListener("abort", onParentAbort, { once: true });
+  const timeoutId = setTimeout(() => controller.abort(), 35_000);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(requestBody),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      const safeErrDetails = sanitizeMediaSecretString(errBody).slice(0, 600);
+      console.error("[CloudflareImageError]", {
+        model,
+        status: res.status,
+        statusText: res.statusText,
+        details: safeErrDetails,
+      });
+      throw new GeminiMediaError({
+        code: res.status === 429 || res.status === 403 ? "media_billing_or_quota" : "media_gen_failed",
+        httpStatus: res.status >= 400 && res.status < 600 ? res.status : 502,
+        mediaType: "image",
+        userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
+        debugReason: `Cloudflare HTTP ${res.status}: ${safeErrDetails}`,
+      });
+    }
+
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+    let imageBuffer: Buffer;
+    let mimeType = "image/jpeg";
+
+    if (contentType.includes("application/json")) {
+      const data = (await res.json()) as any;
+      if (data?.success === false) {
+        const cfErrors = sanitizeMediaSecretString(JSON.stringify(data?.errors || data)).slice(
+          0,
+          500
+        );
+        console.error("[CloudflareImageError]", {
+          model,
+          status: res.status,
+          details: cfErrors,
+        });
+        throw new GeminiMediaError({
+          code: "media_gen_failed",
+          httpStatus: 502,
+          mediaType: "image",
+          userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
+          debugReason: `Cloudflare JSON error: ${cfErrors}`,
+        });
+      }
+
+      const rawB64 = typeof data?.result?.image === "string" ? data.result.image.trim() : "";
+      const cleanBase64 = rawB64.includes(",") ? rawB64.split(",")[1] || "" : rawB64;
+      if (!cleanBase64 || cleanBase64.length < 64) {
+        console.error("[CloudflareImageError]", {
+          model,
+          status: res.status,
+          details: "Cloudflare JSON response did not contain data.result.image base64.",
+        });
+        throw new GeminiMediaError({
+          code: "media_gen_failed",
+          httpStatus: 502,
+          mediaType: "image",
+          userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
+          debugReason: "Empty data.result.image from Cloudflare Workers AI",
+        });
+      }
+
+      imageBuffer = Buffer.from(cleanBase64, "base64");
+      mimeType = "image/jpeg";
+    } else if (contentType.startsWith("image/")) {
+      const arrayBuf = await res.arrayBuffer();
+      imageBuffer = Buffer.from(arrayBuf);
+      mimeType = contentType.split(";")[0]?.trim() || "image/jpeg";
+    } else {
+      const arrayBuf = await res.arrayBuffer();
+      imageBuffer = Buffer.from(arrayBuf);
+      mimeType = "image/jpeg";
+    }
+
+    if (!imageBuffer || imageBuffer.byteLength < 256) {
+      console.error("[CloudflareImageError]", {
+        model,
+        status: res.status,
+        details: `Invalid image payload size (${imageBuffer?.byteLength || 0} bytes)`,
+      });
+      throw new GeminiMediaError({
+        code: "media_gen_failed",
+        httpStatus: 502,
+        mediaType: "image",
+        userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
+        debugReason: "Cloudflare returned empty binary image buffer",
+      });
+    }
+
+    const base64 = imageBuffer.toString("base64");
+    const storagePath = `images/${Date.now()}-${randomUUID()}.jpg`;
+    const uploadedUrl = await uploadBufferToSupabaseMedia({
+      buffer: imageBuffer,
+      storagePath,
+      contentType: mimeType,
+    });
+
+    if (uploadedUrl) {
+      return {
+        url: uploadedUrl,
+        mimeType,
+        base64,
+        buffer: imageBuffer,
+        modelUsed: model,
+        aspectRatio: resolvedRatio,
+        storage: "supabase",
+      };
+    }
+
+    console.warn(
+      `[GeminiMediaStorage] Supabase upload unavailable; using inline base64 fallback for Cloudflare image (${imageBuffer.byteLength} bytes).`
+    );
+    return {
+      url: `data:${mimeType};base64,${base64}`,
+      mimeType,
+      base64,
+      buffer: imageBuffer,
+      modelUsed: model,
+      aspectRatio: resolvedRatio,
+      storage: "data-url",
+    };
+  } catch (err: any) {
+    if (err instanceof GeminiMediaError) {
+      throw err;
+    }
+    const safeMsg = sanitizeMediaSecretString(err?.message || err);
+    console.error("[CloudflareImageError]", {
+      model,
+      message: safeMsg,
+    });
+    if (options?.signal?.aborted) {
+      throw new GeminiMediaError({
+        code: "media_aborted",
+        httpStatus: 499,
+        mediaType: "image",
+        userMessage: "Pembuatan gambar dibatalkan.",
+        debugReason: safeMsg,
+      });
+    }
+    throw new GeminiMediaError({
+      code: "media_gen_failed",
+      httpStatus: 502,
+      mediaType: "image",
+      userMessage: NEUTRAL_MEDIA_ERROR_MESSAGE,
+      debugReason: safeMsg,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+    options?.signal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+/**
+ * Dispatches image generation to `generateImageWithCloudflare` when `IMAGE_PROVIDER === "cloudflare"`
+ * (or by default whenever Cloudflare credentials are configured), while keeping `generateImageWithGemini`
+ * ready for `IMAGE_PROVIDER === "gemini"`.
+ */
+export async function generateActiveImage(
+  prompt: string,
+  aspectRatio?: string,
+  options?: { signal?: AbortSignal }
+): Promise<NativeGeminiImageOutput> {
+  const provider = resolveActiveImageProvider();
+  if (provider === "cloudflare") {
+    return generateImageWithCloudflare(prompt, aspectRatio, options);
+  }
+  return generateImageWithGemini(prompt, aspectRatio, options);
+}
+
+// ============================================================================
 // High-Level Wrappers Used by Manual Endpoints & Chat Media Pipeline
 // ============================================================================
 
 export interface GeneratedImageResult {
   url: string;
-  source: "gemini-native";
+  source: "cloudflare-workers-ai" | "gemini-native";
   modelUsed: string;
   aspectRatio: ImageAspectRatio;
   seed: number;
@@ -1076,7 +1375,7 @@ export async function fetchServerSideGeneratedImageBuffer(params: {
   aspectRatio?: string;
   signal?: AbortSignal;
 }): Promise<{ buffer: Buffer; mimeType: string }> {
-  const generated = await generateImageWithGemini(params.prompt, params.aspectRatio, {
+  const generated = await generateActiveImage(params.prompt, params.aspectRatio, {
     signal: params.signal,
   });
   return {
@@ -1109,7 +1408,8 @@ export async function generateMediaImage(
       ? Math.trunc(opts.seed)
       : randomInt(100_000, 999_999_999);
 
-  const generated = await generateImageWithGemini(
+  const activeProvider = resolveActiveImageProvider();
+  const generated = await generateActiveImage(
     cleanMediaPrompt,
     opts.aspectRatio || normalizeImageAspectRatio(undefined, `${originalPrompt} ${cleanMediaPrompt}`),
     { signal: opts.signal }
@@ -1117,7 +1417,7 @@ export async function generateMediaImage(
 
   return {
     url: generated.url,
-    source: "gemini-native",
+    source: activeProvider === "cloudflare" ? "cloudflare-workers-ai" : "gemini-native",
     modelUsed: generated.modelUsed,
     aspectRatio: generated.aspectRatio,
     seed,
