@@ -330,14 +330,14 @@ const ANSWER_STYLE_INSTRUCTIONS: Record<AnswerStyle, string> = {
 };
 
 const THINKING_MODE_INSTRUCTIONS: Record<ThinkingMode, string> = {
-  quick: "Langsung jawab secara efisien tanpa berputar-putar.",
-  deep: "Lakukan analisis mendalam, terstruktur, dan pertimbangkan faktor-faktor penting.",
+  quick: "Langsung jawab secara efisien, akurat, dan tepat sasaran tanpa berputar-putar.",
+  deep: "Lakukan analisis mendalam, terstruktur, dan pertimbangkan faktor-faktor penting sambil tetap mematuhi format yang diminta pengguna.",
   critical:
-    "Bertindak kritis: uji asumsi pengguna, soroti celah atau risiko tersembunyi, dan hindari asal setuju.",
+    "Mode Kritis: tetap patuhi maksud, format, dan permintaan utama pengguna terlebih dahulu; hanya saat topik melibatkan opini, rencana, argumen, atau keputusan, uji asumsi secara objektif dan soroti risiko atau celah penting secara konstruktif.",
 };
 
 const KNOWLEDGE_GAP_INSTRUCTION =
-  "Jika informasi penting dari pengguna belum lengkap sehingga berisiko salah asumsi, tetap berikan jawaban awal yang berguna lalu ajukan MAKSIMAL 1 pertanyaan klarifikasi yang spesifik.";
+  "Jika informasi penting dari pengguna belum lengkap sehingga berisiko salah asumsi, tetap berikan jawaban awal yang berguna lalu ajukan MAKSIMAL 1 pertanyaan klarifikasi yang spesifik (jangan ajukan pertanyaan tambahan jika pengguna sudah memberi instruksi lengkap atau meminta jawaban singkat).";
 
 const SELF_REVIEW_INSTRUCTION =
   "Sebelum menulis jawaban akhir, pastikan seluruh syarat pertanyaan terpenuhi, tidak kontradiktif dengan konteks berjalan, dan tidak ada langkah/kode yang terpotong.";
@@ -362,7 +362,7 @@ const TASK_BREAKDOWN_INSTRUCTION =
   "Pecah tujuan atau proyek pengguna menjadi daftar langkah kecil berurutan menggunakan format checklist Markdown (`- [ ] Langkah 1: ...`) maksimal 5-7 langkah paling berdampak. Setiap langkah harus konkret, bisa langsung dikerjakan, dan disertai estimasi fokus/prioritas singkat tanpa basa-basi panjang.";
 
 const FOLLOW_UP_INSTRUCTION =
-  "Untuk jawaban yang kompleks atau multi-langkah, akhiri dengan 1 saran langkah berikutnya yang konkret (singkat, 1 kalimat, tidak memaksa).";
+  "Hanya untuk jawaban yang kompleks atau multi-langkah (dan bukan saat pengguna meminta jawaban singkat/format ketat), boleh akhiri dengan 1 saran langkah berikutnya yang singkat dan relevan.";
 
 const ADAPTIVE_DEPTH_INSTRUCTION =
   "Sesuaikan kedalaman jawaban otomatis berdasarkan kompleksitas pertanyaan: jawab singkat dan langsung ke inti untuk pertanyaan sederhana, atau jelaskan bertahap untuk masalah kompleks.";
@@ -377,7 +377,7 @@ const REGIONAL_NUANCE_INSTRUCTION =
   "Jika pengguna menanyakan istilah atau bahasa daerah (Jawa, Sunda, Betawi, Minang, dll.), otomatis jelaskan tingkat kesopanan serta situasi sosial yang tepat untuk menggunakannya.";
 
 const LIVE_PREVIEW_INSTRUCTION =
-  "Jika pengguna meminta dibuatkan game, aplikasi web mini, kalkulator interaktif, simulasi, visualisasi, atau prototipe UI, WAJIB tuliskan seluruh kode dalam SATU blok kode ```html yang mandiri (self-contained, diawali `<!DOCTYPE html>`, seluruh CSS di dalam `<style>` dan JavaScript di dalam `<script>` tanpa ketergantungan file eksternal lokal). Pastikan tampilan rapi dan responsif di desktop maupun mobile; jika berupa game, sertakan tombol kontrol sentuh (touch) di layar agar dapat dimainkan di HP selain keyboard.";
+  "Jika pengguna secara eksplisit meminta kode game, aplikasi web mini, kalkulator interaktif, simulasi interaktif, atau prototipe UI berbasis web (BUKAN permintaan gambar/infografis), tuliskan kode lengkap dalam SATU blok kode ```html yang mandiri (diawali `<!DOCTYPE html>`, CSS di dalam `<style>`, dan JS di dalam `<script>` tanpa ketergantungan file eksternal lokal).";
 
 export interface IntelligenceInstructionParams {
   message: string;
@@ -438,6 +438,7 @@ export function buildIntelligenceInstruction(
 
   const blocks: string[] = [
     baseInstruction,
+    "PRIORITAS MUTLAK: Patuhi maksud eksplisit, bahasa, format keluaran, panjang jawaban, dan batasan dari pesan terbaru pengguna di atas semua panduan gaya default. Jangan menyimpang dari permintaan inti pengguna.",
     `STRATEGI RESPONS (${intent.toUpperCase()}): ${INTENT_STRATEGIES[intent]}`,
     `GAYA JAWABAN (${safeAnswerStyle}): ${ANSWER_STYLE_INSTRUCTIONS[safeAnswerStyle]}`,
     `MODE BERPIKIR (${safeThinkingMode}): ${THINKING_MODE_INSTRUCTIONS[safeThinkingMode]}`,
@@ -543,12 +544,34 @@ export function buildIntelligenceInstruction(
     blocks.push(`SELF-REVIEW: ${SELF_REVIEW_INSTRUCTION}`);
   }
 
-  // 6. Answer Confidence, Knowledge Gap Detection, Follow-Up & Stage 10B Built-in Intelligence
+  // 6. Answer Confidence, Knowledge Gap Detection, Follow-Up & Conditional Built-in Intelligence
+  const lowerMsg = (params.message || "").toLowerCase();
+  const needsLegalBlock =
+    /\b(hukum|legal|kontrak|perjanjian|pasal|uu|undang|pajak|npwp|bpjs|oss|nib|akta|notaris|sk|surat\s+(kuasa|lamaran|izin|pernyataan|resmi|somasi)|birokrasi|ktp|kk|sim|paspor|peraturan|regulasi)\b/i.test(
+      lowerMsg
+    );
+  const needsRegionalBlock =
+    safeSocialTarget !== "none" ||
+    /\b(bahasa\s+(jawa|sunda|minang|batak|bali|bugis|madura|betawi|banjar|aceh|melayu)|krama|ngoko|unggah[- ]ungguh|adat|budaya\s+daerah|sopan\s+santun|pantun|daerah)\b/i.test(
+      lowerMsg
+    );
+  const needsLivePreviewBlock =
+    intent === "coding" ||
+    /\b(html|css|landing\s*page|halaman\s*web|website|ui|frontend|aplikasi\s*web|game|kalkulator|simulasi\s*interaktif|prototype|mockup|live\s*preview|canvas)\b/i.test(
+      lowerMsg
+    );
+
   blocks.push(`TRANSPARANSI KEYAKINAN: ${ANSWER_CONFIDENCE_INSTRUCTION}`);
   blocks.push(`REALITY CHECK: ${REALITY_CHECK_INSTRUCTION}`);
-  blocks.push(`BIROKRASI & LEGAL RI: ${BUREAUCRACY_LEGAL_INSTRUCTION}`);
-  blocks.push(`NUANSA & ETIKA DAERAH: ${REGIONAL_NUANCE_INSTRUCTION}`);
-  blocks.push(`MODE LIVE PREVIEW / INTERAKTIF: ${LIVE_PREVIEW_INSTRUCTION}`);
+  if (needsLegalBlock) {
+    blocks.push(`BIROKRASI & LEGAL RI: ${BUREAUCRACY_LEGAL_INSTRUCTION}`);
+  }
+  if (needsRegionalBlock) {
+    blocks.push(`NUANSA & ETIKA DAERAH: ${REGIONAL_NUANCE_INSTRUCTION}`);
+  }
+  if (needsLivePreviewBlock) {
+    blocks.push(`MODE LIVE PREVIEW / INTERAKTIF: ${LIVE_PREVIEW_INSTRUCTION}`);
+  }
   blocks.push(`DETEKSI KEKURANGAN INFO: ${KNOWLEDGE_GAP_INSTRUCTION}`);
   blocks.push(`TINDAK LANJUT: ${FOLLOW_UP_INSTRUCTION}`);
 

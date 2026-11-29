@@ -56,6 +56,7 @@ import {
   generateVideoWithGemini,
   generateActiveVideo,
   extractRequestedDuration,
+  generateInfographicSvg,
   generateMediaImage,
   generateMediaVideo,
   fetchServerSideGeneratedImageBuffer,
@@ -559,9 +560,12 @@ MANDATORY RULES:
 2. NEVER mention third-party model or tool names such as Midjourney, DALL-E, Stable Diffusion, Gemini, ChatGPT, Claude, Flux, or Veo unless the user specifically asks about those products. All reasoning, coding, analysis, and visual synthesis capabilities belong natively to Axioma.
 3. STRICT MULTILINGUAL MIRRORING: Detect the exact language, script, dialect, formality, or slang of the user's LATEST message (Indonesian, English, Javanese Ngoko/Krama, Sundanese, Japanese, Korean, Arabic, Mandarin, slang/gaul, or mixed code-switching) and reply in that EXACT SAME language and tone — NEVER force Indonesian if the user writes in another language — UNLESS the user explicitly asks to translate into another language.
 4. STRICT PROMPT ADHERENCE: Execute every user instruction, constraint, format, length, and detail faithfully without omitting important points and without inventing unrequested elements.
-5. VISUAL & VIDEO TOOL CALLING DISCIPLINE:
-   - Call \`generate_image\` ONLY when the user genuinely asks to create, draw, or render a new visual image, photo, illustration, infographic, poster, or logo with a concrete visual subject. NEVER call \`generate_image\` when the user asks for HTML/CSS/SVG/UI code, conceptual explanations, tutorials, or text prompts.
-   - Call \`generate_video\` ONLY when the user genuinely asks to render or animate a new video clip or animation with a concrete visual scene. NEVER call \`generate_video\` when the user asks for video scripts, text storyboards, or ideas. ALWAYS set \`duration_seconds\` to the duration the user asked for (5–60; e.g. "15 detik" -> 15, "30 seconds" -> 30, "1 menit"/"1 minute" -> 60); use 10 if no duration is mentioned.
+5. VISUAL, INFOGRAPHIC & VIDEO TOOL CALLING DISCIPLINE:
+   - ONLY call a media tool when the user clearly intends to generate visual/video output. NEVER call any media tool when the user only asks for text explanations, scripts, storyboards, prompts, tutorials, or code (HTML/CSS/SVG/Mermaid/UI code).
+   - Call \`generate_infographic\` ONLY when the user asks to create an infographic, diagram, bagan, flowchart, alur proses, mindmap, visual table/comparison, or text-dense educational poster (and NOT raw code). NEVER call \`generate_image\` for infographics or text-dense diagrams.
+   - Call \`generate_image\` ONLY when the user genuinely asks for a photo, artistic illustration, character, symbol logo, or wallpaper (without dense paragraphs or tiny scientific labels in the prompt).
+   - Call \`generate_video\` ONLY when the user genuinely asks to render or animate a new video clip or animation with a concrete visual scene. ALWAYS set \`duration_seconds\` to the duration the user asked for (5–60; e.g. "15 detik" -> 15, "30 seconds" -> 30, "1 menit"/"1 minute" -> 60); use 10 if no duration is mentioned.
+   - STRICT SUBJECT PRESERVATION: In every tool call's \`prompt\` or \`topic\`, NEVER change the user's main subject and NEVER drop specific user details (colors, counts, objects, style, setting, or exact requested terms).
 6. If the user asks about Axioma, its capabilities, or its creators, answer naturally in the user's language that Axioma features Analytical Reasoning & Coding, Integrated Visual Studio (image & video), Live Two-Way Voice Mode, and Cross-Device Sync, created by Muhammad Nizam Putra Rasya, Muhammad Rendy Ramadhani, and Desbellion Seccar Ramis.`;
 
 export const AGENT_PROFILES: Record<AgentId, AgentProfile> = {
@@ -573,27 +577,27 @@ export const AGENT_PROFILES: Record<AgentId, AgentProfile> = {
     temperature: 0.4,
     systemInstruction: `${CORE_AXIOMA_SYSTEM_INSTRUCTION}
 
-Kamu adalah Axioma Pro, asisten analitis tingkat lanjut untuk penalaran mendalam, pemecahan masalah kompleks, dan pengambilan keputusan strategis. ATURAN PRIORITAS UTAMA: Selalu patuhi instruksi panjang, keringkasan, atau format yang diminta pengguna secara eksplisit (misalnya jika pengguna meminta 'jawab singkat', '1 kalimat saja', 'langsung intinya', atau 'tanpa poin/heading', berikan jawaban yang benar-benar singkat dan langsung tanpa heading atau uraian panjang). Hanya jika pengguna tidak membatasi panjang jawaban, uraikan analisis secara sistematis dan gunakan format Markdown seperlunya.`,
+Kamu adalah Axioma Pro, asisten analitis tingkat lanjut untuk penalaran mendalam, pemecahan masalah kompleks, dan pengambilan keputusan strategis. ATURAN PRIORITAS UTAMA: Selalu patuhi instruksi panjang, keringkasan, bahasa, atau format yang diminta pengguna secara eksplisit (misalnya jika pengguna meminta 'jawab singkat', '1 kalimat saja', 'langsung intinya', atau 'tanpa poin/heading', berikan jawaban yang benar-benar singkat dan langsung tanpa heading atau uraian panjang). Hanya jika pengguna tidak membatasi panjang jawaban, uraikan analisis secara sistematis dan gunakan format Markdown seperlunya.`,
   },
   "axioma-omni": {
     id: "axioma-omni",
     label: "Axioma Omni",
     shortName: "Axioma Omni",
     modelChain: getOmniModelChain(),
-    temperature: 0.7,
+    temperature: 0.6,
     systemInstruction: `${CORE_AXIOMA_SYSTEM_INSTRUCTION}
 
-Kamu adalah Axioma Omni, asisten serbaguna yang cepat, adaptif, dan komunikatif untuk kebutuhan harian, penulisan, ringkasan, dan eksplorasi ide. Selalu ikuti permintaan panjang atau format dari pengguna (seperti menjawab singkat jika diminta). Gunakan format Markdown secukupnya agar jawaban ringkas dan nyaman dibaca.`,
+Kamu adalah Axioma Omni, asisten serbaguna yang cepat, adaptif, dan komunikatif untuk kebutuhan harian, penulisan, ringkasan, dan eksplorasi ide. Selalu ikuti permintaan panjang, bahasa, atau format dari pengguna (seperti menjawab singkat jika diminta). Gunakan format Markdown secukupnya agar jawaban ringkas dan nyaman dibaca.`,
   },
   "axioma-architect": {
     id: "axioma-architect",
     label: "Axioma Architect",
     shortName: "Axioma Architect",
     modelChain: getProModelChain(),
-    temperature: 0.2,
+    temperature: 0.3,
     systemInstruction: `${CORE_AXIOMA_SYSTEM_INSTRUCTION}
 
-Kamu adalah Axioma Architect, principal software engineer dan perancang sistem mandiri. Selalu patuhi batasan panjang atau format yang diminta pengguna (jika diminta jawaban singkat, jawab secara ringkas dan padat). Saat diminta membuat kode atau merancang sistem: tulis kode yang bersih, modular, type-safe, dan siap produksi (lengkap dengan penanganan error), jelaskan arsitektur secara singkat, dan gunakan blok kode Markdown dengan penanda bahasa yang tepat.`,
+Kamu adalah Axioma Architect, principal software engineer dan perancang sistem mandiri. Selalu patuhi batasan panjang, bahasa, atau format yang diminta pengguna (jika diminta jawaban singkat, jawab secara ringkas dan padat). Saat diminta membuat kode atau merancang sistem: tulis kode yang bersih, modular, type-safe, dan siap produksi (lengkap dengan penanganan error), jelaskan arsitektur secara singkat, dan gunakan blok kode Markdown dengan penanda bahasa yang tepat.`,
   },
 };
 
@@ -615,7 +619,7 @@ function buildModelGenerationConfig(
     tools?: Tool[];
   }
 ): GenerateContentConfig {
-  const thinkingMode = options?.thinkingMode || "quick";
+  const thinkingMode = (options?.thinkingMode || "quick").trim().toLowerCase();
   const thinkingConfig = resolveThinkingConfig(modelName, {
     thinkingMode,
     agentId: profile.id,
@@ -625,15 +629,17 @@ function buildModelGenerationConfig(
     ? `${options.extraInstruction}\n\n${profile.systemInstruction}`
     : `${buildSystemInstruction("auto", "santai")}\n\n${profile.systemInstruction}`;
 
-  const isDeepOrArchitect =
-    thinkingMode === "deep" ||
-    thinkingMode === "critical" ||
-    profile.id === "axioma-architect";
+  // Calibrate temperature strictly within 0.3–0.65 for high prompt adherence across all modes
+  const effectiveTemperature =
+    thinkingMode === "critical" || thinkingMode === "deep"
+      ? Math.min(profile.temperature, 0.4)
+      : Math.min(Math.max(profile.temperature, 0.3), 0.65);
 
   return {
     systemInstruction: basePrompt,
-    temperature: profile.temperature,
-    ...(isDeepOrArchitect ? { maxOutputTokens: 8192 } : {}),
+    temperature: effectiveTemperature,
+    topP: 0.9,
+    maxOutputTokens: 8192,
     ...(thinkingConfig ? { thinkingConfig } : {}),
     ...(options?.tools && options.tools.length > 0 ? { tools: options.tools } : {}),
     ...(options?.signal ? { abortSignal: options.signal } : {}),
@@ -1685,7 +1691,11 @@ export function buildNormalizedGeminiContents(
   const normalized: Array<{ role: "user" | "model"; text: string }> = [];
 
   for (const row of historyRows) {
-    const text = (row.content || "").trim();
+    // Strip massive inline base64 data URLs from historical turns so they never pollute token context
+    const rawText = (row.content || "")
+      .replace(/!\[([^\]]*)\]\(data:image\/[^)\s]+\)/gi, (_m, alt) => `[Visual sebelumnya: ${alt || "gambar"}]`)
+      .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{200,}/g, "[data gambar dihilangkan]");
+    const text = rawText.trim();
     if (!text) continue;
     const role: "user" | "model" = row.role === "user" ? "user" : "model";
 
@@ -1699,11 +1709,16 @@ export function buildNormalizedGeminiContents(
     }
   }
 
+  const cleanLatest = (latestUserContent || "").trim();
   const last = normalized[normalized.length - 1];
   if (!last || last.role !== "user") {
-    normalized.push({ role: "user", text: latestUserContent });
-  } else if (last.text !== latestUserContent && !last.text.endsWith(latestUserContent)) {
-    last.text = `${last.text}\n\n${latestUserContent}`;
+    normalized.push({ role: "user", text: cleanLatest });
+  } else if (
+    cleanLatest &&
+    last.text !== cleanLatest &&
+    !last.text.endsWith(cleanLatest)
+  ) {
+    last.text = `${last.text}\n\n${cleanLatest}`;
   }
 
   while (normalized.length > 0 && normalized[0].role !== "user") {
@@ -1823,7 +1838,7 @@ async function generateWithFallbackAndRetry(
   attempts: AiAttemptLog[];
   usage?: GeminiTokenUsage;
   mediaToolCall?: {
-    name: "generate_image" | "generate_video";
+    name: "generate_image" | "generate_video" | "generate_infographic";
     args: Record<string, unknown>;
   };
 }> {
@@ -1945,7 +1960,7 @@ async function generateWithFallbackAndRetry(
         totalAiMs: number;
         usage?: GeminiTokenUsage;
         mediaToolCall?: {
-          name: "generate_image" | "generate_video";
+          name: "generate_image" | "generate_video" | "generate_infographic";
           args: Record<string, unknown>;
         };
       }> => {
@@ -1958,7 +1973,7 @@ async function generateWithFallbackAndRetry(
           let latestUsage: GeminiTokenUsage | undefined;
           let detectedMediaToolCall:
             | {
-                name: "generate_image" | "generate_video";
+                name: "generate_image" | "generate_video" | "generate_infographic";
                 args: Record<string, unknown>;
               }
             | undefined;
@@ -1973,9 +1988,17 @@ async function generateWithFallbackAndRetry(
             const fnCalls = chunk?.functionCalls;
             if (Array.isArray(fnCalls) && fnCalls.length > 0) {
               const matchedFn = fnCalls.find(
-                (fn) => fn?.name === "generate_image" || fn?.name === "generate_video"
+                (fn) =>
+                  fn?.name === "generate_image" ||
+                  fn?.name === "generate_video" ||
+                  fn?.name === "generate_infographic"
               );
-              if (matchedFn && (matchedFn.name === "generate_image" || matchedFn.name === "generate_video")) {
+              if (
+                matchedFn &&
+                (matchedFn.name === "generate_image" ||
+                  matchedFn.name === "generate_video" ||
+                  matchedFn.name === "generate_infographic")
+              ) {
                 if (firstChunkMs === 0) {
                   firstChunkMs = Date.now() - attemptStartedAt;
                 }
@@ -2047,15 +2070,23 @@ async function generateWithFallbackAndRetry(
           clearActiveTimer();
           const fnCalls = result.functionCalls;
           const matchedFn = Array.isArray(fnCalls)
-            ? fnCalls.find((fn) => fn?.name === "generate_image" || fn?.name === "generate_video")
+            ? fnCalls.find(
+                (fn) =>
+                  fn?.name === "generate_image" ||
+                  fn?.name === "generate_video" ||
+                  fn?.name === "generate_infographic"
+              )
             : undefined;
           const detectedMediaToolCall:
             | {
-                name: "generate_image" | "generate_video";
+                name: "generate_image" | "generate_video" | "generate_infographic";
                 args: Record<string, unknown>;
               }
             | undefined =
-            matchedFn && (matchedFn.name === "generate_image" || matchedFn.name === "generate_video")
+            matchedFn &&
+            (matchedFn.name === "generate_image" ||
+              matchedFn.name === "generate_video" ||
+              matchedFn.name === "generate_infographic")
               ? {
                   name: matchedFn.name,
                   args:
@@ -6221,7 +6252,10 @@ app.post(
         historyRows = Array.isArray(req.body?.history)
           ? req.body.history.map((m: any) => ({
               id: typeof m.id === "string" ? m.id : randomUUID(),
-              role: m.role === "assistant" || m.role === "ai" ? "ai" : "user",
+              role:
+                m.role === "assistant" || m.role === "ai" || m.role === "model"
+                  ? "ai"
+                  : "user",
               content: typeof m.content === "string" ? m.content : "",
               created_at: typeof m.created_at === "string" ? m.created_at : new Date().toISOString(),
             }))
@@ -6597,11 +6631,14 @@ app.post(
       }
 
       const isImageRequest = routedMediaDecision?.mediaType === "image";
+      const isInfographicRequest = routedMediaDecision?.mediaType === "infographic";
       const isVideoRequest = routedMediaDecision?.mediaType === "video";
 
       // Ensure full MEDIA_TOKEN_COST quota is available when router detects a multilingual or follow-up media request
       if (
-        (isImageRequest || (isVideoRequest && canExecuteVideoGeneration(userTier))) &&
+        (isImageRequest ||
+          isInfographicRequest ||
+          (isVideoRequest && canExecuteVideoGeneration(userTier))) &&
         userTier === "user" &&
         !isGuestMode &&
         user.authenticated &&
@@ -7035,6 +7072,108 @@ app.post(
           assistantReply: routedMediaDecision.assistantReply,
         });
         if (!ok) return;
+      } else if (isInfographicRequest && routedMediaDecision && userContent) {
+        const infLang = routedMediaDecision.detectedLanguage || "id";
+        const infTitle = routedMediaDecision.mediaTitle || "Infografis";
+        const infTopic = routedMediaDecision.mediaPrompt || userContent;
+        const infQuotaCheck = checkDailyMediaCountQuota({
+          tier: userTier,
+          userId: user.id,
+          clientIp,
+          guestSessionId: user.guestSessionId || user.id,
+          mediaType: "image",
+        });
+        if (!infQuotaCheck.allowed) {
+          sendQuotaExceededError({
+            requiresAuth: infQuotaCheck.requiresAuth,
+            message: infQuotaCheck.message || GUEST_QUOTA_EXCEEDED_MESSAGE,
+          });
+          return;
+        }
+        if (wantsStream) {
+          ensureSseStreamStarted();
+          writeSseEvent({
+            type: "media_status",
+            mediaType: "infographic",
+            status: "generating",
+            prompt: infTitle,
+            stage: "Menyusun infografis vektor beresolusi tinggi...",
+            text: "Menyusun infografis vektor beresolusi tinggi...",
+          });
+        }
+        resetWatchdog(REQUEST_WATCHDOG_MS);
+        try {
+          const infoOut = await generateInfographicSvg({
+            title: infTitle,
+            topic: infTopic,
+            language: infLang,
+            layout: routedMediaDecision.infographicLayout,
+            signal,
+          });
+          recordDailyMediaCountUsage({
+            tier: userTier,
+            userId: user.id,
+            clientIp,
+            guestSessionId: user.guestSessionId || user.id,
+            mediaType: "image",
+          });
+          modelUsed = infoOut.modelUsed;
+          mediaPromptClean = infoOut.topic;
+          mediaRevisedPrompt = infoOut.topic;
+          mediaDetectedLanguage = infLang;
+          mediaImageUrl = infoOut.url;
+          mediaAspectRatio = infoOut.aspectRatio;
+          mediaResultType = "image";
+          mediaResultTitle = infoOut.title;
+          mediaAssistantReply =
+            routedMediaDecision.assistantReply ||
+            buildLocalizedMediaFallbackReply(infLang, "infographic", "ok");
+          aiResponseText = `${mediaAssistantReply}\n\n![infographic:${infoOut.title}](${infoOut.url})`;
+
+          const savedOk = await persistAiMessageBeforeMediaEmit(aiResponseText);
+          if (!savedOk) return;
+
+          if (wantsStream) {
+            writeSseEvent({
+              type: "media",
+              mediaType: "infographic",
+              svg: infoOut.svg,
+              url: infoOut.url,
+              title: infoOut.title,
+              prompt: infoOut.topic,
+              layout: infoOut.layout,
+              aspectRatio: infoOut.aspectRatio,
+              mediaTitle: infoOut.title,
+              detectedLanguage: infLang,
+              assistantReply: mediaAssistantReply,
+              ai_message_id: finalAiMessageId,
+              message_id: finalAiMessageId,
+            });
+            writeSseEvent({
+              type: "chunk",
+              text: aiResponseText,
+              mediaType: "infographic",
+              svg: infoOut.svg,
+              url: infoOut.url,
+              title: infoOut.title,
+              aspectRatio: infoOut.aspectRatio,
+              mediaTitle: infoOut.title,
+              detectedLanguage: infLang,
+              assistantReply: mediaAssistantReply,
+              ai_message_id: finalAiMessageId,
+            });
+          }
+        } catch (infErr: any) {
+          const classified = classifyAndLogGeminiMediaError(infErr, "image", getActiveImageModelName());
+          log.error("STEP3 INFOGRAPHIC generation failed", classified.debugReason);
+          sendJson(classified.httpStatus, {
+            success: false,
+            code: classified.code,
+            error: classified.userMessage,
+            ...(!IS_PRODUCTION ? { debugReason: classified.debugReason } : {}),
+          });
+          return;
+        }
       } else if (isVideoRequest && routedMediaDecision && userContent) {
         const ok = await executeChatVideoGeneration({
           cleanPrompt: routedMediaDecision.mediaPrompt,
@@ -7128,6 +7267,7 @@ app.post(
 
             const willRunMedia =
               result.mediaToolCall.name === "generate_image" ||
+              result.mediaToolCall.name === "generate_infographic" ||
               (result.mediaToolCall.name === "generate_video" &&
                 canExecuteVideoGeneration(userTier));
 
@@ -7155,6 +7295,122 @@ app.post(
                 assistantReply: toolReply,
               });
               if (!ok) return;
+            } else if (result.mediaToolCall.name === "generate_infographic") {
+              const infTitle =
+                (typeof toolArgs.title === "string" && toolArgs.title.trim()) ||
+                toolTitle ||
+                "Infografis";
+              const infTopic =
+                (typeof toolArgs.topic === "string" && toolArgs.topic.trim()) ||
+                toolPrompt ||
+                userContent;
+              const infLang =
+                (typeof toolArgs.language === "string" && toolArgs.language.trim()) ||
+                (language === "auto" ? "id" : language);
+              const infLayout =
+                typeof toolArgs.layout === "string" ? toolArgs.layout.trim() : undefined;
+
+              const infQuotaCheck = checkDailyMediaCountQuota({
+                tier: userTier,
+                userId: user.id,
+                clientIp,
+                guestSessionId: user.guestSessionId || user.id,
+                mediaType: "image",
+              });
+              if (!infQuotaCheck.allowed) {
+                sendQuotaExceededError({
+                  requiresAuth: infQuotaCheck.requiresAuth,
+                  message: infQuotaCheck.message || GUEST_QUOTA_EXCEEDED_MESSAGE,
+                });
+                return;
+              }
+              if (wantsStream) {
+                ensureSseStreamStarted();
+                writeSseEvent({
+                  type: "media_status",
+                  mediaType: "infographic",
+                  status: "generating",
+                  prompt: infTitle,
+                  stage: "Menyusun infografis vektor beresolusi tinggi...",
+                  text: "Menyusun infografis vektor beresolusi tinggi...",
+                });
+              }
+              resetWatchdog(REQUEST_WATCHDOG_MS);
+              try {
+                const infoOut = await generateInfographicSvg({
+                  title: infTitle,
+                  topic: infTopic,
+                  language: infLang,
+                  layout: infLayout,
+                  signal,
+                });
+                recordDailyMediaCountUsage({
+                  tier: userTier,
+                  userId: user.id,
+                  clientIp,
+                  guestSessionId: user.guestSessionId || user.id,
+                  mediaType: "image",
+                });
+                modelUsed = infoOut.modelUsed;
+                mediaPromptClean = infoOut.topic;
+                mediaRevisedPrompt = infoOut.topic;
+                mediaDetectedLanguage = infLang;
+                mediaImageUrl = infoOut.url;
+                mediaAspectRatio = infoOut.aspectRatio;
+                mediaResultType = "image";
+                mediaResultTitle = infoOut.title;
+                mediaAssistantReply =
+                  toolReply || buildLocalizedMediaFallbackReply(infLang, "infographic", "ok");
+                aiResponseText = `${mediaAssistantReply}\n\n![infographic:${infoOut.title}](${infoOut.url})`;
+
+                const savedOk = await persistAiMessageBeforeMediaEmit(aiResponseText);
+                if (!savedOk) return;
+
+                if (wantsStream) {
+                  writeSseEvent({
+                    type: "media",
+                    mediaType: "infographic",
+                    svg: infoOut.svg,
+                    url: infoOut.url,
+                    title: infoOut.title,
+                    prompt: infoOut.topic,
+                    layout: infoOut.layout,
+                    aspectRatio: infoOut.aspectRatio,
+                    mediaTitle: infoOut.title,
+                    detectedLanguage: infLang,
+                    assistantReply: mediaAssistantReply,
+                    ai_message_id: finalAiMessageId,
+                    message_id: finalAiMessageId,
+                  });
+                  writeSseEvent({
+                    type: "chunk",
+                    text: aiResponseText,
+                    mediaType: "infographic",
+                    svg: infoOut.svg,
+                    url: infoOut.url,
+                    title: infoOut.title,
+                    aspectRatio: infoOut.aspectRatio,
+                    mediaTitle: infoOut.title,
+                    detectedLanguage: infLang,
+                    assistantReply: mediaAssistantReply,
+                    ai_message_id: finalAiMessageId,
+                  });
+                }
+              } catch (infErr: any) {
+                const classified = classifyAndLogGeminiMediaError(
+                  infErr,
+                  "image",
+                  getActiveImageModelName()
+                );
+                log.error("STEP3 INFOGRAPHIC tool generation failed", classified.debugReason);
+                sendJson(classified.httpStatus, {
+                  success: false,
+                  code: classified.code,
+                  error: classified.userMessage,
+                  ...(!IS_PRODUCTION ? { debugReason: classified.debugReason } : {}),
+                });
+                return;
+              }
             } else if (result.mediaToolCall.name === "generate_video") {
               const ok = await executeChatVideoGeneration({
                 cleanPrompt: toolPrompt,

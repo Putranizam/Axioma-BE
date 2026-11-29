@@ -17,12 +17,12 @@ function resolveFastRouterChain(): string[] {
   return customFast ? [customFast, ...omni.filter((m) => m !== customFast)] : omni;
 }
 
-export type RoutedMediaType = "none" | "image" | "video";
+export type RoutedMediaType = "none" | "image" | "video" | "infographic";
 
 export interface MediaRouterHistoryTurn {
   role: "user" | "ai";
   content: string;
-  mediaType?: "image" | "video";
+  mediaType?: "image" | "video" | "infographic";
   mediaPrompt?: string;
   detectedLanguage?: string;
 }
@@ -31,7 +31,7 @@ export interface UnifiedMediaRouterInput {
   userMessage: string;
   recentMessages?: MediaRouterHistoryTurn[];
   lastMediaPrompt?: string;
-  lastMediaType?: "image" | "video";
+  lastMediaType?: "image" | "video" | "infographic";
   forcedMediaType?: "image" | "video";
   hasAttachment?: boolean;
   signal?: AbortSignal;
@@ -45,6 +45,7 @@ export interface UnifiedMediaRouterResult {
   mediaPrompt: string;
   searchKeywords: string;
   assistantReply: string;
+  infographicLayout?: "vertical" | "landscape" | "comparison" | "flowchart";
 }
 
 const SLASH_CMD_REGEX = /^\s*\/[a-z0-9_-]+/i;
@@ -54,7 +55,7 @@ const CODE_BLOCK_REGEX = /```[\s\S]*```/;
 const MULTILINGUAL_MEDIA_CANDIDATE_REGEX = new RegExp(
   [
     // Indonesian, Malay, Javanese, Sundanese, slang, & common typos
-    "\\b(gambar|gmbr|gmb|gambarin|gambari|gambarkan|foto|fto|poto|fotokan|fotoin|lukis|lukisan|lukiskan|ilustrasi|poster|logo|banner|spanduk|brosur|flyer|stiker|sticker|wallpaper|karikatur|sketsa|potret|desain|desainkan|desainin|rancangkan|visual|visualisasi|video|vidio|videokan|klip|animasi|animasikan)\\b",
+    "\\b(gambar|gmbr|gmb|gambarin|gambari|gambarkan|foto|fto|poto|fotokan|fotoin|lukis|lukisan|lukiskan|ilustrasi|poster|logo|banner|spanduk|brosur|flyer|stiker|sticker|wallpaper|karikatur|sketsa|potret|desain|desainkan|desainin|rancangkan|visual|visualisasi|infografis|infographic|diagram|bagan|flowchart|mindmap|skema|video|vidio|videokan|klip|animasi|animasikan)\\b",
     // English & European visual cues
     "\\b(image|images|photo|photograph|photography|picture|pic|illustration|artwork|drawing|draw|paint|painting|sketch|portrait|render|rendering|cinematic|clip|footage|animation|animate|logo|poster|banner|thumbnail|wallpaper|avatar|imagen|dibujar|dibujo|dessin|dessiner|bild|zeichne)\\b",
     // Japanese (Kanji / Hiragana / Katakana)
@@ -244,7 +245,7 @@ export function detectHeuristicLanguageCode(text: string): string {
 
 export function buildLocalizedMediaFallbackReply(
   lang: string,
-  mediaType: "image" | "video",
+  mediaType: "image" | "video" | "infographic",
   status: "ok" | "video_not_found" | "error" = "ok"
 ): string {
   const normalized = (lang || "id").toLowerCase().split(/[-_]/)[0];
@@ -389,7 +390,7 @@ export function sanitizeRouterMediaTitle(
   rawTitle: unknown,
   mediaPrompt: string,
   lang: string,
-  mediaType: "image" | "video"
+  mediaType: "image" | "video" | "infographic"
 ): string {
   if (typeof rawTitle === "string" && rawTitle.trim()) {
     const cleaned = rawTitle
@@ -457,10 +458,11 @@ const UNIFIED_ROUTER_SYSTEM_PROMPT = `You are Axioma's Unified Multilingual Medi
 Analyze the user's LATEST message together with the recent conversation history and previous media metadata (\`lastMediaPrompt\`, \`lastMediaType\`), then return ONLY a single valid JSON object with this exact schema:
 {
   "detectedLanguage": "string (BCP-47 or short code of the user's latest message, e.g. id, en, jv, su, ja, ko, ar, zh, es, mixed)",
-  "mediaType": "none" | "image" | "video",
+  "mediaType": "none" | "image" | "video" | "infographic",
+  "infographicLayout": "vertical" | "landscape" | "comparison" | "flowchart",
   "needsClarification": boolean,
   "mediaTitle": "string (concise 2–5 word descriptive title in detectedLanguage summarizing the visual subject, e.g. 'Kucing Oranye di Kafe Malam'; empty string if mediaType is none)",
-  "mediaPrompt": "string (precise visual/cinematic scene description in English; empty string if mediaType is none)",
+  "mediaPrompt": "string (precise visual/cinematic scene description in English for image/video, OR complete topic & key points in detectedLanguage for infographic; empty string if mediaType is none)",
   "searchKeywords": "string (2-4 core English visual nouns/actions separated by spaces for stock video lookup; empty string if mediaType is none)",
   "assistantReply": "string (short, natural 1–2 sentence reply in the EXACT SAME language and tone/register as detectedLanguage)"
 }
@@ -473,10 +475,11 @@ MANDATORY SUBJECT COMPLETENESS VALIDATION (HIGHEST PRIORITY — OVERRIDES \`forc
   3. Set \`"assistantReply"\` to a friendly, concise clarifying question in \`detectedLanguage\` asking what visual they want (e.g. for id: "Boleh, mau dibuatkan gambar apa nih? Misalnya pemandangan, poster, karakter, atau gaya tertentu?").
 
 CLASSIFICATION RULES FOR \`mediaType\` (WHEN A CONCRETE SUBJECT OR REVISION EXISTS):
-1. If \`forcedMediaType\` is explicitly provided ("image" or "video") AND a concrete visual subject or revision exists, set \`mediaType\` to \`forcedMediaType\`.
-2. \`"video"\`: ONLY when the user explicitly asks for a video, clip, moving animation, footage, OR asks to animate / turn the previous image into a moving video, OR modifies an existing video (\`lastMediaType === "video"\`).
-3. \`"image"\`: When the user asks to generate/draw/paint/design/photograph an image, photo, illustration, poster, banner, logo, sticker, wallpaper with a clear subject, OR asks to edit/revise/modify the previous image (\`lastMediaType === "image"\`, e.g. creating a variation, changing colors, clothes, background, lighting, style, or adding text).
-4. \`"none"\` (with \`"needsClarification": false\` and \`"assistantReply": ""\`): Normal text conversation, coding, Q&A, tutorials ("how to draw..."), asking for written prompt ideas, or switching away from previous media to ask an unrelated text question.
+1. If \`forcedMediaType\` is explicitly provided ("video") AND a concrete visual subject or revision exists, set \`mediaType\` to \`"video"\`.
+2. \`"infographic"\`: When \`forcedMediaType !== "video"\` AND the user asks for an infographic, infografis, diagram, bagan, flowchart, alur proses, mindmap, skema, tabel visual, comparison chart, atau poster edukasi berteks padat (termasuk siklus biokimia, arsitektur sistem, atau ringkasan materi berpoin). Set \`infographicLayout\` to \`"flowchart"\`, \`"comparison"\`, \`"landscape"\`, or \`"vertical"\` (default). Keep \`mediaPrompt\` rich with the exact topic and key scientific/educational points in \`detectedLanguage\`.
+3. \`"video"\`: ONLY when the user explicitly asks for a video, clip, moving animation, footage, OR asks to animate / turn the previous image into a moving video, OR modifies an existing video (\`lastMediaType === "video"\`).
+4. \`"image"\`: When the user asks for a photo, artistic illustration, character, symbol logo, or wallpaper with a clear subject (WITHOUT dense educational text/paragraphs), OR asks to edit/revise/modify the previous image (\`lastMediaType === "image"\`). Never ask for dense paragraphs or tiny text in \`mediaPrompt\`.
+5. \`"none"\` (with \`"needsClarification": false\` and \`"assistantReply": ""\`): Normal text conversation, coding, Q&A, tutorials ("how to draw..."), asking for written prompt ideas, or switching away from previous media to ask an unrelated text question.
 
 STRICT RULES FOR \`mediaTitle\` (WHEN \`mediaType\` IS "image" OR "video"):
 - Write a clean, descriptive 2 to 5 word title in \`detectedLanguage\` summarizing the visual subject & setting (e.g. "Kucing Oranye di Kafe Malam", "Poster Kopi Senja Vintage", "Cyberpunk Alley in Rain", "夕暮れの京都の鳥居").
@@ -630,10 +633,25 @@ export async function runUnifiedMultilingualMediaRouter(
 
   if (llmNeedsClarification || parsedJson?.mediaType === "none") {
     mediaType = "none";
-  } else if (parsedJson?.mediaType === "image" || parsedJson?.mediaType === "video") {
+  } else if (
+    parsedJson?.mediaType === "image" ||
+    parsedJson?.mediaType === "video" ||
+    parsedJson?.mediaType === "infographic"
+  ) {
     mediaType = parsedJson.mediaType;
   } else if (!parsedJson && (input.forcedMediaType === "image" || input.forcedMediaType === "video")) {
     mediaType = input.forcedMediaType;
+  }
+
+  // Deterministic guard: if the user explicitly asks for an infographic/diagram/flowchart/mindmap/chart (and not video), route to vector SVG infographic
+  if (
+    mediaType === "image" &&
+    input.forcedMediaType !== "video" &&
+    /\b(infografis|infographic|diagram|bagan|flowchart|mindmap|mind\s*map|tabel\s+visual|poster\s+edukasi|alur\s+proses|jalur\s+metabolisme)\b/i.test(
+      rawMessage
+    )
+  ) {
+    mediaType = "infographic";
   }
 
   if (mediaType === "none") {
@@ -690,7 +708,10 @@ export async function runUnifiedMultilingualMediaRouter(
       mediaTitle: "",
       mediaPrompt: "",
       searchKeywords: "",
-      assistantReply: buildSubjectClarificationReply(detectedLanguage, mediaType),
+      assistantReply: buildSubjectClarificationReply(
+        detectedLanguage,
+        mediaType === "video" ? "video" : "image"
+      ),
     };
     console.log("[AxiomaMedia]", {
       detectedLanguage: safeClarify.detectedLanguage,
@@ -720,14 +741,27 @@ export async function runUnifiedMultilingualMediaRouter(
       ? cleanSingleLinePrompt(parsedJson.assistantReply)
       : buildLocalizedMediaFallbackReply(detectedLanguage, mediaType, "ok");
 
+  const rawLayout =
+    typeof parsedJson?.infographicLayout === "string"
+      ? parsedJson.infographicLayout.trim().toLowerCase()
+      : "";
+  const infographicLayout: UnifiedMediaRouterResult["infographicLayout"] =
+    rawLayout === "vertical" ||
+    rawLayout === "landscape" ||
+    rawLayout === "comparison" ||
+    rawLayout === "flowchart"
+      ? rawLayout
+      : undefined;
+
   const finalResult: UnifiedMediaRouterResult = {
     detectedLanguage,
     mediaType,
     needsClarification: false,
     mediaTitle,
-    mediaPrompt: candidatePrompt,
+    mediaPrompt: mediaType === "infographic" ? rawMessage : candidatePrompt,
     searchKeywords,
     assistantReply,
+    ...(infographicLayout ? { infographicLayout } : {}),
   };
 
   console.log("[AxiomaMedia]", {

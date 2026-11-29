@@ -211,14 +211,14 @@ export function normalizeVideoAspectRatio(
 export const GENERATE_IMAGE_DECLARATION: FunctionDeclaration = {
   name: "generate_image",
   description:
-    "Generate a new visual image, photo, illustration, infographic, poster, or logo using Axioma's visual engine. ONLY call this tool when the user genuinely asks to create/draw/render a visual image AND specifies a concrete visual subject. NEVER call this tool when the user asks for HTML/CSS/SVG code, explanations, tutorials, or text prompts, and NEVER call it if no subject is specified (ask a clarifying question in text instead).",
+    "Generate a new visual image, photo, illustration, character, symbol logo, or wallpaper using Axioma's raster image engine. ONLY call this tool when the user explicitly wants an artistic illustration, photo, character, symbol logo, or wallpaper (NEVER call when the user asks for text, scripts, tutorials, or code, and NEVER ask for dense paragraphs or tiny scientific labels inside the image). For infographics, diagrams, charts, flowcharts, mindmaps, visual tables, or text-heavy educational posters, ALWAYS call `generate_infographic` instead.",
   parameters: {
     type: Type.OBJECT,
     properties: {
       prompt: {
         type: Type.STRING,
         description:
-          "Detailed single-line English visual description faithful to the user's request (subjects, composition, colors, style, lighting, cultural details, and any exact requested text in double quotes).",
+          "Detailed single-line English visual description strictly faithful to the user's request. NEVER change the user's main subject and NEVER drop specific details (objects, counts, colors, clothing, pose, setting, style, lighting, cultural details). Do NOT ask for dense paragraphs or tiny text inside the image.",
       },
       aspect_ratio: {
         type: Type.STRING,
@@ -240,17 +240,55 @@ export const GENERATE_IMAGE_DECLARATION: FunctionDeclaration = {
   },
 };
 
+export const GENERATE_INFOGRAPHIC_DECLARATION: FunctionDeclaration = {
+  name: "generate_infographic",
+  description:
+    "Generate a crisp, legible, vector SVG infographic, diagram, chart, flowchart, mindmap, visual comparison table, or text-dense educational poster with accurate terminology. ONLY call this tool when the user genuinely asks for a visual infographic, diagram, bagan, flowchart, alur proses, mindmap, tabel visual, struktur/jalur biokimia/ilmiah, atau poster edukasi berteks padat. NEVER call when the user asks for raw HTML/SVG/Mermaid code, text-only bullet explanations, or tutorials. NEVER use `generate_image` for text-heavy educational diagrams or infographics.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      title: {
+        type: Type.STRING,
+        description:
+          "Clear, accurate infographic title in the exact language requested by the user.",
+      },
+      topic: {
+        type: Type.STRING,
+        description:
+          "Complete topic description preserving EVERY specific subject, term, step, formula, comparison, and constraint requested by the user without altering the main subject or dropping key points.",
+      },
+      language: {
+        type: Type.STRING,
+        description:
+          'Language of the text inside the infographic (e.g., "id" for Indonesian or "en" for English). Defaults to "id".',
+      },
+      layout: {
+        type: Type.STRING,
+        enum: ["vertical", "landscape", "comparison", "flowchart"],
+        description:
+          'Visual layout style: "vertical" (default poster/summary), "landscape" (wide multi-column), "comparison" (side-by-side), or "flowchart" (process/pathway arrows).',
+      },
+      assistantReply: {
+        type: Type.STRING,
+        description:
+          "Short 1-sentence natural introduction in the user's exact language and tone.",
+      },
+    },
+    required: ["title", "topic"],
+  },
+};
+
 export const GENERATE_VIDEO_DECLARATION: FunctionDeclaration = {
   name: "generate_video",
   description:
-    "Render a new short cinematic MP4 video clip or animation using Axioma's video engine. ONLY call this tool when the user genuinely asks to create, render, or animate a video/clip AND specifies a concrete visual scene. NEVER call this tool when the user asks for video scripts, text storyboards, or ideas, and NEVER call it if no scene is specified.",
+    "Render a new short cinematic MP4 video clip or animation using Axioma's video engine. ONLY call this tool when the user genuinely asks to create, render, or animate a video/clip AND specifies a concrete visual scene. NEVER call this tool when the user asks for video scripts, text storyboards, code, or ideas, and NEVER call it if no scene is specified.",
   parameters: {
     type: Type.OBJECT,
     properties: {
       prompt: {
         type: Type.STRING,
         description:
-          "Detailed single-line English cinematic description covering subject, action/motion, camera movement, environment, and lighting.",
+          "Detailed single-line English cinematic description strictly faithful to the user's request (subject, action/motion, camera movement, environment, lighting). NEVER change the user's main subject or omit specific details requested by the user.",
       },
       aspect_ratio: {
         type: Type.STRING,
@@ -279,7 +317,11 @@ export const GENERATE_VIDEO_DECLARATION: FunctionDeclaration = {
 
 export const GEMINI_MEDIA_TOOLS: Tool[] = [
   {
-    functionDeclarations: [GENERATE_IMAGE_DECLARATION, GENERATE_VIDEO_DECLARATION],
+    functionDeclarations: [
+      GENERATE_IMAGE_DECLARATION,
+      GENERATE_INFOGRAPHIC_DECLARATION,
+      GENERATE_VIDEO_DECLARATION,
+    ],
   },
 ];
 
@@ -1255,8 +1297,8 @@ export async function generateImageWithCloudflare(
       : { width: 1024, height: 1024 };
   const primaryRequestBody = isFluxModel
     ? resolvedRatio === "1:1"
-      ? { prompt: cleanPrompt, steps: 4 }
-      : { prompt: cleanPrompt, steps: 4, width: fluxDims.width, height: fluxDims.height }
+      ? { prompt: cleanPrompt, steps: 8 }
+      : { prompt: cleanPrompt, steps: 8, width: fluxDims.width, height: fluxDims.height }
     : { prompt: cleanPrompt };
 
   const controller = new AbortController();
@@ -1283,7 +1325,7 @@ export async function generateImageWithCloudflare(
           Authorization: `Bearer ${apiToken}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ prompt: cleanPrompt, steps: 4 }),
+        body: JSON.stringify({ prompt: cleanPrompt, steps: 8 }),
         signal: controller.signal,
       });
     }
@@ -2172,4 +2214,245 @@ export async function generateMediaVideo(
     provider: activeVideoProvider === "gemini" ? "gemini-veo" : "slideshow",
     message: "Video berhasil dirender.",
   };
+}
+
+// ============================================================================
+// 3. Vector SVG Infographic Generator (`generateInfographicSvg`) & XSS Sanitizer
+// ============================================================================
+
+export type InfographicLayout = "vertical" | "landscape" | "comparison" | "flowchart";
+
+export function normalizeInfographicLayout(
+  rawLayout?: string,
+  promptHint?: string
+): InfographicLayout {
+  const cleaned = (rawLayout || "").trim().toLowerCase();
+  if (
+    cleaned === "vertical" ||
+    cleaned === "landscape" ||
+    cleaned === "comparison" ||
+    cleaned === "flowchart"
+  ) {
+    return cleaned;
+  }
+  const lower = `${cleaned} ${promptHint || ""}`.toLowerCase();
+  if (/\b(flowchart|alur|proses|pathway|siklus|cycle|tahapan|diagram\s+alir)\b/.test(lower)) {
+    return "flowchart";
+  }
+  if (/\b(perbandingan|bandingkan|comparison|vs|versus|tabel|perbedaan)\b/.test(lower)) {
+    return "comparison";
+  }
+  if (/\b(landscape|horizontal|16\s*:\s*9|widescreen|slide)\b/.test(lower)) {
+    return "landscape";
+  }
+  return "vertical";
+}
+
+/**
+ * Strictly sanitizes generated SVG markup to prevent XSS / external resource injection:
+ * - Extracts only the `<svg ...>...</svg>` document.
+ * - Strips `<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`, `<link>`, `<meta>`, `<base>`, `<image>`.
+ * - Strips `<style>` blocks containing `@import` or `url(`.
+ * - Strips all inline `on*` event handler attributes and `javascript:` / `vbscript:` / `data:text/html` / external `http(s):` URI values.
+ */
+export function sanitizeSvg(rawSvg: string): string {
+  const source = String(rawSvg || "")
+    .replace(/```(?:svg|xml|html)?/gi, "")
+    .replace(/```/g, "")
+    .trim();
+
+  const svgMatch = source.match(/<svg\b[\s\S]*?<\/svg>/i);
+  if (!svgMatch) {
+    return "";
+  }
+
+  let svg = svgMatch[0];
+
+  // Remove dangerous paired & self-closing tags
+  const dangerousTags = [
+    "script",
+    "foreignObject",
+    "iframe",
+    "object",
+    "embed",
+    "link",
+    "meta",
+    "base",
+    "image",
+  ];
+  for (const tag of dangerousTags) {
+    const pairedRe = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}>`, "gi");
+    const selfRe = new RegExp(`<${tag}\\b[^>]*\\/?>`, "gi");
+    svg = svg.replace(pairedRe, "").replace(selfRe, "");
+  }
+
+  // Strip <style> blocks containing @import or url(
+  svg = svg.replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (full, cssContent: string) => {
+    if (/@import|url\s*\(|expression\s*\(/i.test(cssContent || "")) {
+      return "";
+    }
+    return full;
+  });
+
+  // Strip XML/HTML comments that could hide payloads
+  svg = svg.replace(/<!--[\s\S]*?-->/g, "");
+
+  // Remove all inline event handler attributes (onload=, onclick=, onerror=, etc.)
+  svg = svg.replace(/\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+
+  // Remove javascript:, vbscript:, data:text/html, and external http(s):// references in attributes
+  svg = svg.replace(
+    /\s+(?:xlink:)?(?:href|src|action|formaction|data)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    (full, dQuoted, sQuoted, unquoted) => {
+      const val = String(dQuoted ?? sQuoted ?? unquoted ?? "").trim();
+      const lowerVal = val.toLowerCase().replace(/[\u0000-\u0020]+/g, "");
+      if (
+        lowerVal.startsWith("javascript:") ||
+        lowerVal.startsWith("vbscript:") ||
+        lowerVal.startsWith("data:text/html") ||
+        lowerVal.startsWith("http://") ||
+        lowerVal.startsWith("https://")
+      ) {
+        return "";
+      }
+      return full;
+    }
+  );
+
+  // Strip url(...) or expression(...) inside inline style attributes
+  svg = svg.replace(/\s+style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (full, dQuoted, sQuoted) => {
+    const val = String(dQuoted ?? sQuoted ?? "");
+    if (/url\s*\(|expression\s*\(|@import|javascript:/i.test(val)) {
+      return "";
+    }
+    return full;
+  });
+
+  // Ensure xmlns="http://www.w3.org/2000/svg" is present on root <svg>
+  if (!/<svg\b[^>]*\bxmlns\s*=/i.test(svg)) {
+    svg = svg.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+
+  return svg.trim();
+}
+
+export interface GeneratedInfographicResult {
+  svg: string;
+  url: string;
+  title: string;
+  topic: string;
+  language: string;
+  layout: InfographicLayout;
+  aspectRatio: "16:9" | "4:3" | "3:4";
+  modelUsed: string;
+  storage: "supabase" | "data-url";
+}
+
+export async function generateInfographicSvg(params: {
+  title: string;
+  topic: string;
+  language?: string;
+  layout?: string;
+  signal?: AbortSignal;
+}): Promise<GeneratedInfographicResult> {
+  const title = sanitizeCleanMediaPrompt(params.title || "").slice(0, 140) || "Infografis";
+  const topic = sanitizeCleanMediaPrompt(params.topic || "");
+  if (!topic) {
+    throw new GeminiMediaError({
+      code: "media_gen_failed",
+      httpStatus: 400,
+      mediaType: "image",
+      userMessage: "Topik infografis tidak boleh kosong.",
+      debugReason: "Empty infographic topic",
+    });
+  }
+
+  const language = (params.language || "id").trim().toLowerCase() || "id";
+  const layout = normalizeInfographicLayout(params.layout, `${title} ${topic}`);
+  const isWideLayout = layout === "landscape" || layout === "flowchart";
+  const viewBox = isWideLayout ? "0 0 1400 900" : "0 0 1080 1350";
+  const canvasWidth = isWideLayout ? 1400 : 1080;
+  const canvasHeight = isWideLayout ? 900 : 1350;
+  const aspectRatio: "16:9" | "4:3" | "3:4" = isWideLayout ? "16:9" : "3:4";
+  const flashModel = (process.env.GEMINI_FLASH_MODEL || "gemini-2.5-flash").trim();
+
+  const langLabel =
+    language.startsWith("en")
+      ? "English"
+      : language.startsWith("ja")
+        ? "Japanese"
+        : language.startsWith("ko")
+          ? "Korean"
+          : language.startsWith("ar")
+            ? "Arabic"
+            : language.startsWith("zh")
+              ? "Mandarin Chinese"
+              : "Indonesian";
+
+  const svgPrompt = [
+    `Create ONE complete, standalone, publication-grade vector SVG infographic.`,
+    `Title: "${title}"`,
+    `Topic & Key Content: ${topic}`,
+    `Language for ALL text inside SVG: ${langLabel} (${language})`,
+    `Layout style: ${layout}`,
+    "",
+    "STRICT TECHNICAL & VISUAL RULES:",
+    `1. Root element MUST be <svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}" width="${canvasWidth}" height="${canvasHeight}">.`,
+    `2. Use ONLY clean vector shapes (<rect>, <circle>, <line>, <path>, <polygon>, <polyline>, <g>, <defs>, <linearGradient>, <marker>) and <text>/<tspan>.`,
+    `3. Global font stack: font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif".`,
+    `4. NEVER use <foreignObject>, external images (<image>, http://, https://), <script>, or CSS @import.`,
+    `5. TYPOGRAPHY & NO OVERLAP (CRITICAL):`,
+    `   - Use generous outer margins (48px) and inner card padding (24px–28px).`,
+    `   - Break multi-line text explicitly using multiple <tspan x="..." dy="24"> lines so NO line ever overflows its card width!`,
+    `   - Keep each bullet concise (max 45–55 characters per line) and reserve enough vertical card height for every line.`,
+    `   - Leave clear vertical gaps (20px–28px) between cards and boxes.`,
+    `6. VISUAL DESIGN:`,
+    `   - High-contrast modern dark-slate or crisp off-white palette with cohesive accent colors (#4f46e5 indigo, #0ea5e9 sky, #10b981 emerald, #f59e0b amber), rounded cards (rx="18"), numbered badges, clean vector icons, and directional arrows (<marker> arrowheads) for flows/processes.`,
+    `   - Include header banner with title + subtitle, structured grid cards or ${layout} diagram nodes, and a concise footer takeaway bar.`,
+    `   - Every scientific, technical, or educational term MUST be 100% accurate and spelled properly in ${langLabel}.`,
+    `7. Output ONLY the raw <svg ...>...</svg> markup with no markdown fences and no commentary.`,
+  ].join("\n");
+
+  try {
+    const ai = getGoogleGenAIClient();
+    const response = await ai.models.generateContent({
+      model: flashModel,
+      contents: svgPrompt,
+      config: {
+        temperature: 0.35,
+        maxOutputTokens: 8192,
+        ...(params.signal ? { abortSignal: params.signal } : {}),
+      },
+    });
+
+    const rawText = String(response?.text || "");
+    const cleanSvg = sanitizeSvg(rawText);
+
+    if (!cleanSvg || !cleanSvg.toLowerCase().includes("<svg") || cleanSvg.length < 180) {
+      throw new Error("Infographic generator returned empty or invalid SVG markup.");
+    }
+
+    const svgBuffer = Buffer.from(cleanSvg, "utf8");
+    const storagePath = `infographics/${Date.now()}-${randomUUID()}.svg`;
+    const uploadedUrl = await uploadBufferToSupabaseMedia({
+      buffer: svgBuffer,
+      storagePath,
+      contentType: "image/svg+xml",
+    });
+
+    const fallbackDataUrl = `data:image/svg+xml;base64,${svgBuffer.toString("base64")}`;
+    return {
+      svg: cleanSvg,
+      url: uploadedUrl || fallbackDataUrl,
+      title,
+      topic,
+      language,
+      layout,
+      aspectRatio,
+      modelUsed: flashModel,
+      storage: uploadedUrl ? "supabase" : "data-url",
+    };
+  } catch (err: any) {
+    throw classifyAndLogGeminiMediaError(err, "image", flashModel);
+  }
 }
