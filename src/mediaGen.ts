@@ -56,8 +56,30 @@ export function getActiveImageModelName(): string {
     : getActiveGeminiImageModel();
 }
 
+import type { AccountTier } from "./config/quotaConfig";
+
 export function isVideoGenerationEnabled(): boolean {
   return (process.env.VIDEO_GENERATION_ENABLED || "").trim().toLowerCase() === "true";
+}
+
+export function isAdminVideoTestingAllowed(): boolean {
+  return (process.env.ADMIN_ALLOW_VIDEO_TESTING || "").trim().toLowerCase() === "true";
+}
+
+/**
+ * Determines whether Veo video generation is permitted for `tier`:
+ * - `true` when `VIDEO_GENERATION_ENABLED === "true"`
+ * - `true` when `tier === "super_admin"` AND `ADMIN_ALLOW_VIDEO_TESTING === "true"`
+ * - `false` otherwise (safe testing mode without calling Veo or triggering billing errors).
+ */
+export function canExecuteVideoGeneration(tier: AccountTier = "guest"): boolean {
+  if (isVideoGenerationEnabled()) {
+    return true;
+  }
+  if (tier === "super_admin" && isAdminVideoTestingAllowed()) {
+    return true;
+  }
+  return false;
 }
 
 export function getGuestImageDailyLimit(): number {
@@ -117,10 +139,10 @@ export function getSupabaseMediaBucket(): string {
 }
 
 export type ImageAspectRatio = "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
-export type VideoAspectRatio = "16:9" | "9:16";
+export type VideoAspectRatio = "16:9" | "9:16" | "1:1";
 
 const VALID_IMAGE_RATIOS = new Set<string>(["1:1", "16:9", "9:16", "4:3", "3:4"]);
-const VALID_VIDEO_RATIOS = new Set<string>(["16:9", "9:16"]);
+const VALID_VIDEO_RATIOS = new Set<string>(["16:9", "9:16", "1:1"]);
 
 export function normalizeImageAspectRatio(
   rawRatio?: string,
@@ -158,28 +180,32 @@ export function normalizeVideoAspectRatio(
   if (/\b(9\s*:\s*16|portrait|vertical|story|reels|tiktok|shorts)\b/.test(lower)) {
     return "9:16";
   }
+  if (/\b(1\s*:\s*1|square|kotak|persegi)\b/.test(lower)) {
+    return "1:1";
+  }
   return "16:9";
 }
 
 /**
  * Official Gemini Function Calling tool declarations (`generate_image` & `generate_video`)
- * so normal chat auto-triggers route directly into `generateImageWithGemini` and `generateVideoWithGemini`.
+ * for automatic visual & video synthesis directly inside normal chat conversations.
  */
 export const GENERATE_IMAGE_DECLARATION: FunctionDeclaration = {
   name: "generate_image",
   description:
-    "Generate a high-quality visual image, illustration, photo, poster, or logo using Axioma's native visual engine. ONLY call this tool when the user explicitly wants to create/edit an image AND has specified a concrete visual subject or scene. NEVER call this tool if the user has not mentioned a concrete subject (ask a clarifying question in text instead).",
+    "Generate a new visual image, photo, illustration, infographic, poster, or logo using Axioma's visual engine. ONLY call this tool when the user genuinely asks to create/draw/render a visual image AND specifies a concrete visual subject. NEVER call this tool when the user asks for HTML/CSS/SVG code, explanations, tutorials, or text prompts, and NEVER call it if no subject is specified (ask a clarifying question in text instead).",
   parameters: {
     type: Type.OBJECT,
     properties: {
       prompt: {
         type: Type.STRING,
         description:
-          "Detailed single-line English visual scene description preserving all user details (subjects, colors, style, lighting, cultural nuances, and any exact requested text inside double quotes).",
+          "Detailed single-line English visual description faithful to the user's request (subjects, composition, colors, style, lighting, cultural details, and any exact requested text in double quotes).",
       },
-      aspectRatio: {
+      aspect_ratio: {
         type: Type.STRING,
-        description: 'Aspect ratio of the image: "1:1", "16:9", "9:16", "4:3", or "3:4". Defaults to "1:1".',
+        enum: ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        description: 'Aspect ratio of the generated image. Defaults to "1:1".',
       },
       mediaTitle: {
         type: Type.STRING,
@@ -199,18 +225,23 @@ export const GENERATE_IMAGE_DECLARATION: FunctionDeclaration = {
 export const GENERATE_VIDEO_DECLARATION: FunctionDeclaration = {
   name: "generate_video",
   description:
-    "Generate a short cinematic MP4 video clip using Axioma's native video engine. ONLY call this tool when the user explicitly asks to create, render, or animate a video/clip AND has specified a concrete visual scene or subject. NEVER call this tool if no subject is specified (ask a clarifying question in text instead).",
+    "Render a new short cinematic MP4 video clip or animation using Axioma's video engine. ONLY call this tool when the user genuinely asks to create, render, or animate a video/clip AND specifies a concrete visual scene. NEVER call this tool when the user asks for video scripts, text storyboards, or ideas, and NEVER call it if no scene is specified.",
   parameters: {
     type: Type.OBJECT,
     properties: {
       prompt: {
         type: Type.STRING,
         description:
-          "Detailed single-line English cinematic video prompt describing the subject, environment, smooth motion, lighting, and camera movement.",
+          "Detailed single-line English cinematic description covering subject, action/motion, camera movement, environment, and lighting.",
       },
-      aspectRatio: {
+      aspect_ratio: {
         type: Type.STRING,
-        description: 'Aspect ratio of the video: "16:9" (landscape) or "9:16" (vertical). Defaults to "16:9".',
+        enum: ["16:9", "9:16", "1:1"],
+        description: 'Aspect ratio of the generated video. Defaults to "16:9".',
+      },
+      duration_seconds: {
+        type: Type.NUMBER,
+        description: "Target clip duration in seconds (5 to 8). Defaults to 5.",
       },
       mediaTitle: {
         type: Type.STRING,
@@ -841,7 +872,7 @@ export async function generateVideoWithGemini(
   prompt: string,
   aspectRatio?: string,
   onProgress?: (update: VideoProgressUpdate) => void | Promise<void>,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; durationSeconds?: number }
 ): Promise<NativeGeminiVideoOutput> {
   const cleanPrompt = sanitizeCleanMediaPrompt(prompt);
   if (!cleanPrompt) {
@@ -856,6 +887,11 @@ export async function generateVideoWithGemini(
 
   const activeVideoModel = getActiveGeminiVideoModel();
   const resolvedRatio = normalizeVideoAspectRatio(aspectRatio, cleanPrompt);
+  const veoSupportedRatio: "16:9" | "9:16" = resolvedRatio === "9:16" ? "9:16" : "16:9";
+  const clampedDuration =
+    typeof options?.durationSeconds === "number" && Number.isFinite(options.durationSeconds)
+      ? Math.min(8, Math.max(5, Math.round(options.durationSeconds)))
+      : 5;
   const apiKey = getGeminiApiKey();
   const signal = options?.signal;
   const startedAt = Date.now();
@@ -874,8 +910,8 @@ export async function generateVideoWithGemini(
     await onProgress?.({
       elapsedMs: 0,
       pollCount: 0,
-      percent: 8,
-      message: "Memulai perenderan video...",
+      percent: 10,
+      message: "Memulai perenderan adegan video...",
     });
 
     try {
@@ -883,14 +919,29 @@ export async function generateVideoWithGemini(
         model: activeVideoModel,
         prompt: cleanPrompt,
         config: {
-          aspectRatio: resolvedRatio,
+          aspectRatio: veoSupportedRatio,
           numberOfVideos: 1,
+          durationSeconds: clampedDuration,
           ...(signal ? { abortSignal: signal } : {}),
         },
       });
     } catch (sdkVideoErr: any) {
       const sdkMsg = String(sdkVideoErr?.message || "");
-      if (sdkMsg.includes("only supported by the Gemini Enterprise Agent Platform")) {
+      const sdkMsgLower = sdkMsg.toLowerCase();
+      if (
+        (sdkVideoErr?.status === 400 || sdkMsgLower.includes("400")) &&
+        sdkMsgLower.includes("duration")
+      ) {
+        operation = await ai.models.generateVideos({
+          model: activeVideoModel,
+          prompt: cleanPrompt,
+          config: {
+            aspectRatio: veoSupportedRatio,
+            numberOfVideos: 1,
+            ...(signal ? { abortSignal: signal } : {}),
+          },
+        });
+      } else if (sdkMsg.includes("only supported by the Gemini Enterprise Agent Platform")) {
         // Fallback to official Gemini API v1beta `:predictLongRunning` for AI Studio keys in SDK v3.6+
         const modelIdClean = activeVideoModel.replace(/^models\//i, "");
         const startRes = await fetch(
@@ -906,8 +957,9 @@ export async function generateVideoWithGemini(
             body: JSON.stringify({
               instances: [{ prompt: cleanPrompt }],
               parameters: {
-                aspectRatio: resolvedRatio,
+                aspectRatio: veoSupportedRatio,
                 sampleCount: 1,
+                durationSeconds: clampedDuration,
               },
             }),
             signal,
@@ -983,17 +1035,27 @@ export async function generateVideoWithGemini(
       }
 
       const elapsedMs = Date.now() - startedAt;
-      // Smooth asymptotic progress curve (12% -> 90%) while polling
-      const computedPercent = Math.min(
-        90,
-        Math.max(12, Math.round(12 + 78 * (1 - Math.exp(-elapsedMs / 45_000))))
-      );
+      // Stepped & smooth milestones (30% -> 55% -> 80% -> 90%) while Veo renders frames
+      const milestonePercent =
+        pollCount === 1
+          ? 30
+          : pollCount === 2
+          ? 55
+          : pollCount === 3
+          ? 80
+          : Math.min(90, 80 + Math.min(10, (pollCount - 3) * 3));
+      const stageText =
+        milestonePercent <= 35
+          ? "Menyusun komposisi & gerakan kamera..."
+          : milestonePercent <= 60
+          ? "Merender frame sinematik..."
+          : "Memoles pencahayaan & detail gerakan...";
 
       await onProgress?.({
         elapsedMs,
         pollCount,
-        percent: computedPercent,
-        message: `Merender adegan video (${computedPercent}%)...`,
+        percent: milestonePercent,
+        message: stageText,
       });
     }
 
@@ -1162,7 +1224,21 @@ export async function generateImageWithCloudflare(
 
   const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`;
   const isFluxModel = model.toLowerCase().includes("flux");
-  const requestBody = isFluxModel ? { prompt: cleanPrompt, steps: 4 } : { prompt: cleanPrompt };
+  const fluxDims: { width: number; height: number } =
+    resolvedRatio === "16:9"
+      ? { width: 1024, height: 576 }
+      : resolvedRatio === "9:16"
+      ? { width: 576, height: 1024 }
+      : resolvedRatio === "4:3"
+      ? { width: 1024, height: 768 }
+      : resolvedRatio === "3:4"
+      ? { width: 768, height: 1024 }
+      : { width: 1024, height: 1024 };
+  const primaryRequestBody = isFluxModel
+    ? resolvedRatio === "1:1"
+      ? { prompt: cleanPrompt, steps: 4 }
+      : { prompt: cleanPrompt, steps: 4, width: fluxDims.width, height: fluxDims.height }
+    : { prompt: cleanPrompt };
 
   const controller = new AbortController();
   const onParentAbort = () => controller.abort();
@@ -1170,15 +1246,28 @@ export async function generateImageWithCloudflare(
   const timeoutId = setTimeout(() => controller.abort(), 35_000);
 
   try {
-    const res = await fetch(endpoint, {
+    let res = await fetch(endpoint, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiToken}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify(requestBody),
+      body: JSON.stringify(primaryRequestBody),
       signal: controller.signal,
     });
+
+    // If model schema rejects custom width/height with 400, immediately retry clean default body
+    if (!res.ok && res.status === 400 && isFluxModel && resolvedRatio !== "1:1") {
+      res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ prompt: cleanPrompt, steps: 4 }),
+        signal: controller.signal,
+      });
+    }
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => "");

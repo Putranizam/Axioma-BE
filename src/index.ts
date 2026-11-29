@@ -65,9 +65,10 @@ import {
   getActiveGeminiImageModel,
   getActiveGeminiVideoModel,
   isVideoGenerationEnabled,
+  canExecuteVideoGeneration,
+  normalizeImageAspectRatio,
+  normalizeVideoAspectRatio,
   VIDEO_DISABLED_USER_MESSAGE,
-  checkGuestDailyImageQuota,
-  recordGuestDailyImageUsage,
 } from "./mediaGen";
 import { detectDirectMediaIntent } from "./utils/mediaIntentDetector";
 import { buildStrictVisualPrompt } from "./utils/strictVisualPrompt";
@@ -78,17 +79,26 @@ import {
   type MediaRouterHistoryTurn,
 } from "./services/multilingualMediaRouter";
 import {
+  type AccountTier,
+  GUEST_QUOTA_EXCEEDED_MESSAGE,
   MEDIA_TOKEN_COST,
   MIN_TOKENS_TO_START,
+  USER_TOKEN_QUOTA_EXCEEDED_MESSAGE,
+  getUserTier,
   resolveQuotaModelKey,
   type QuotaModelKey,
 } from "./config/quotaConfig";
 import {
   bindQuotaSupabaseClient,
   getUserQuota,
+  getAccountTierStatus,
   prefetchUserQuotaState,
   checkTokenQuotaPreFlight,
   recordTokenUsage,
+  checkGuestTokenQuotaPreFlight,
+  recordGuestTokenUsage,
+  checkDailyMediaCountQuota,
+  recordDailyMediaCountUsage,
   estimateTokenCountFromChars,
   type PreflightUserQuotaState,
   type TokenUsageSummary,
@@ -402,6 +412,17 @@ app.options(/.*/, cors(corsOptions));
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
+// Pre-verify Supabase Auth Bearer session (cached via SHA-256 hash) so server-verified Super Admin
+// bypasses Express & custom rate limiters without ever trusting client-supplied admin flags.
+app.use("/api/", async (req: Request, _res: Response, next: NextFunction) => {
+  try {
+    await verifyBearerSessionCached(req);
+  } catch {
+    // Non-fatal; individual route handlers still invoke resolveRequestUser
+  }
+  next();
+});
+
 // Rate Limiting via express-rate-limit (#1, #3)
 const globalApiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
@@ -410,6 +431,7 @@ const globalApiLimiter = rateLimit({
   legacyHeaders: false,
   validate: { trustProxy: false },
   skip: (req) => {
+    if ((req as any).axiomaIsSuperAdmin === true) return true;
     const p = (req.path || "").replace(/\/+$/, "") || "/";
     return p === "/health" || p === "/api/health";
   },
@@ -426,6 +448,7 @@ const chatGeminiLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   validate: { trustProxy: false },
+  skip: (req) => (req as any).axiomaIsSuperAdmin === true,
   message: {
     success: false,
     code: "rate_limited",
@@ -532,7 +555,10 @@ MANDATORY RULES:
 2. NEVER mention third-party model or tool names such as Midjourney, DALL-E, Stable Diffusion, Gemini, ChatGPT, Claude, Flux, or Veo unless the user specifically asks about those products. All reasoning, coding, analysis, and visual synthesis capabilities belong natively to Axioma.
 3. STRICT MULTILINGUAL MIRRORING: Detect the exact language, script, dialect, formality, or slang of the user's LATEST message (Indonesian, English, Javanese Ngoko/Krama, Sundanese, Japanese, Korean, Arabic, Mandarin, slang/gaul, or mixed code-switching) and reply in that EXACT SAME language and tone — NEVER force Indonesian if the user writes in another language — UNLESS the user explicitly asks to translate into another language.
 4. STRICT PROMPT ADHERENCE: Execute every user instruction, constraint, format, length, and detail faithfully without omitting important points and without inventing unrequested elements.
-5. If the user asks about Axioma, its capabilities, or its creators, answer naturally in the user's language that Axioma features Analytical Reasoning & Coding, Integrated Visual Studio (image & video), Live Two-Way Voice Mode, and Cross-Device Sync, created by Muhammad Nizam Putra Rasya, Muhammad Rendy Ramadhani, and Desbellion Seccar Ramis.`;
+5. VISUAL & VIDEO TOOL CALLING DISCIPLINE:
+   - Call \`generate_image\` ONLY when the user genuinely asks to create, draw, or render a new visual image, photo, illustration, infographic, poster, or logo with a concrete visual subject. NEVER call \`generate_image\` when the user asks for HTML/CSS/SVG/UI code, conceptual explanations, tutorials, or text prompts.
+   - Call \`generate_video\` ONLY when the user genuinely asks to render or animate a new video clip or animation with a concrete visual scene. NEVER call \`generate_video\` when the user asks for video scripts, text storyboards, or ideas.
+6. If the user asks about Axioma, its capabilities, or its creators, answer naturally in the user's language that Axioma features Analytical Reasoning & Coding, Integrated Visual Studio (image & video), Live Two-Way Voice Mode, and Cross-Device Sync, created by Muhammad Nizam Putra Rasya, Muhammad Rendy Ramadhani, and Desbellion Seccar Ramis.`;
 
 export const AGENT_PROFILES: Record<AgentId, AgentProfile> = {
   "axioma-pro": {
@@ -1022,7 +1048,10 @@ function getDailyGeminiUsageSnapshot(): { date: string; count: number; limit: nu
   };
 }
 
-function canConsumeDailyGeminiQuota(): boolean {
+function canConsumeDailyGeminiQuota(req?: Request): boolean {
+  if (req && (req as any).axiomaIsSuperAdmin === true) {
+    return true;
+  }
   const snapshot = getDailyGeminiUsageSnapshot();
   return snapshot.count < snapshot.limit;
 }
@@ -1180,6 +1209,7 @@ interface ApiResponse<T = any> {
   user_message_id?: string | null;
   imageUrl?: string;
   videoUrl?: string;
+  aspectRatio?: string;
   mediaType?: "image" | "video";
   mediaTitle?: string;
   mediaPrompt?: string;
@@ -1187,6 +1217,10 @@ interface ApiResponse<T = any> {
   detectedLanguage?: string;
   assistantReply?: string;
   jobId?: string;
+  requiresAuth?: boolean;
+  tier?: AccountTier;
+  isAdmin?: boolean;
+  isUnlimited?: boolean;
   unit?: "token";
   plan?: "free" | "pro";
   dailyLimit?: number;
@@ -1272,6 +1306,8 @@ interface ResolvedUser {
   authenticated: boolean;
   email?: string;
   name?: string;
+  appMetadata?: Record<string, unknown>;
+  guestSessionId?: string;
 }
 
 // Helpers
@@ -1449,15 +1485,18 @@ if (typeof inMemoryCacheCleanupTimer.unref === "function") {
 }
 
 /**
- * Resolves the calling user:
- * - Checks for `x-guest-mode: true` -> returns guest user immediately.
- * - If `Authorization: Bearer <jwt>` is provided and valid, verifies via short-TTL SHA-256 cache or Supabase Auth.
- * - In Guest Mode (no valid JWT), assigns a guest identity and permits access to Gemini AI chat without 401 error.
+ * Verifies a Supabase Auth Bearer JWT server-side (`supabase.auth.getUser(rawToken)`)
+ * using short-TTL SHA-256 hash caching, capturing `id`, `email`, and `app_metadata`.
+ * NEVER trusts client-supplied admin flags or unverified JWT payloads.
  */
-async function resolveRequestUser(
+async function verifyBearerSessionCached(
   req: Request,
-  log: Logger
-): Promise<{ user: ResolvedUser | null; authError?: string }> {
+  log?: Logger
+): Promise<ResolvedUser | null> {
+  if ((req as any).axiomaAuthChecked === true) {
+    return ((req as any).axiomaVerifiedUser as ResolvedUser | null) || null;
+  }
+
   const isExplicitGuest = req.headers["x-guest-mode"] === "true";
   const authHeader = req.headers.authorization;
   let rawToken = "";
@@ -1478,7 +1517,10 @@ async function resolveRequestUser(
     const now = Date.now();
     const cachedAuth = authTokenCache.get(tokenHash);
     if (cachedAuth && cachedAuth.expiresAt > now) {
-      return { user: cachedAuth.user };
+      (req as any).axiomaAuthChecked = true;
+      (req as any).axiomaVerifiedUser = cachedAuth.user;
+      (req as any).axiomaIsSuperAdmin = getUserTier(cachedAuth.user) === "super_admin";
+      return cachedAuth.user;
     }
     if (cachedAuth) {
       authTokenCache.delete(tokenHash);
@@ -1488,6 +1530,7 @@ async function resolveRequestUser(
       const { data, error } = await supabase.auth.getUser(rawToken);
       if (!error && data?.user) {
         const meta = (data.user.user_metadata || {}) as Record<string, unknown>;
+        const appMetadata = (data.user.app_metadata || {}) as Record<string, unknown>;
         const email = typeof data.user.email === "string" ? data.user.email.trim() : "";
         const name =
           (typeof meta.full_name === "string" && meta.full_name.trim()) ||
@@ -1499,6 +1542,7 @@ async function resolveRequestUser(
           authenticated: true,
           email,
           name,
+          appMetadata,
         };
         const jwtExpMs = extractJwtExpiryMs(rawToken);
         const cacheExpiresAt =
@@ -1513,30 +1557,58 @@ async function resolveRequestUser(
             AUTH_TOKEN_CACHE_MAX_ENTRIES
           );
         }
-        return { user: resolvedUser };
+        (req as any).axiomaAuthChecked = true;
+        (req as any).axiomaVerifiedUser = resolvedUser;
+        (req as any).axiomaIsSuperAdmin = getUserTier(resolvedUser) === "super_admin";
+        return resolvedUser;
       }
-      log.warn(`AUTH token validation failed: ${error?.message || "no user"}. Falling back to guest mode.`);
+      log?.warn(`AUTH token validation failed: ${error?.message || "no user"}. Falling back to guest mode.`);
     } catch (err: any) {
-      log.warn(`AUTH token exception: ${err?.message || "unknown"}. Falling back to guest mode.`);
+      log?.warn(`AUTH token exception: ${err?.message || "unknown"}. Falling back to guest mode.`);
     }
   }
 
-  // Guest Mode: Allow without authentication
+  (req as any).axiomaAuthChecked = true;
+  (req as any).axiomaVerifiedUser = null;
+  (req as any).axiomaIsSuperAdmin = false;
+  return null;
+}
+
+/**
+ * Resolves the calling user:
+ * - Checks for `x-guest-mode: true` -> returns guest user immediately.
+ * - If `Authorization: Bearer <jwt>` is provided and valid, verifies via short-TTL SHA-256 cache or Supabase Auth.
+ * - In Guest Mode (no valid JWT), assigns a deterministic guest identity (`IP + session/guest ID`).
+ */
+async function resolveRequestUser(
+  req: Request,
+  log: Logger
+): Promise<{ user: ResolvedUser | null; authError?: string }> {
+  const verifiedUser = await verifyBearerSessionCached(req, log);
+  if (verifiedUser) {
+    return { user: verifiedUser };
+  }
+
+  // Guest Mode: Allow without authentication, tracked by IP + session/guest ID
   const rawHeaderUserId = req.headers["x-user-id"];
   const headerUserId = typeof rawHeaderUserId === "string" ? rawHeaderUserId.trim() : "";
-  const effectiveId =
+  const validGuestSid =
     headerUserId &&
     headerUserId !== "null" &&
     headerUserId !== "undefined" &&
     headerUserId.length >= 3 &&
     headerUserId.length <= 128
       ? headerUserId
-      : `guest-${randomUUID().slice(0, 8)}`;
+      : "";
+  const clientIp = getClientIp(req);
+  const ipTag = createHash("sha256").update(clientIp || "unknown").digest("hex").slice(0, 10);
+  const effectiveId = validGuestSid || `guest-${ipTag}`;
 
   return {
     user: {
       id: effectiveId,
       authenticated: false,
+      guestSessionId: validGuestSid || "anon",
     },
   };
 }
@@ -2472,8 +2544,8 @@ app.get("/api/health", (_req: Request, res: Response) => {
   return res.status(200).json({ ok: true });
 });
 
-// Daily Token Quota Info Endpoint: GET /api/quota
-app.get("/api/quota", async (req: Request, res: Response) => {
+// 3-Tier Account & Daily Quota Status Handler: GET /api/me & GET /api/quota
+async function handleAccountStatusAndQuota(req: Request, res: Response) {
   const requestId = randomUUID().slice(0, 8);
   const log = createLogger(requestId);
 
@@ -2487,22 +2559,48 @@ app.get("/api/quota", async (req: Request, res: Response) => {
       });
     }
 
-    const quota = await getUserQuota(user.id);
-    res.setHeader("X-Axioma-Remaining-Tokens", String(quota.remainingTokens));
+    const clientIp = getClientIp(req);
+    const status = await getAccountTierStatus({
+      user,
+      clientIp,
+      guestSessionId: user.guestSessionId || user.id,
+    });
+
+    res.setHeader(
+      "X-Axioma-Remaining-Tokens",
+      status.isUnlimited ? "unlimited" : String(status.tokens.remaining ?? 0)
+    );
+
     return res.status(200).json({
       success: true,
       authenticated: user.authenticated,
-      ...quota,
+      user: user.authenticated
+        ? {
+            id: user.id,
+            email: user.email || "",
+            name: user.name || "Pengguna",
+          }
+        : null,
+      tier: status.tier,
+      isAdmin: status.isAdmin,
+      isUnlimited: status.isUnlimited,
+      tokens: status.tokens,
+      images: status.images,
+      videos: status.videos,
+      ...status.quotaSnapshot,
     });
   } catch (err: any) {
-    log.error("GET /api/quota error", err);
+    log.error("GET /api/me | /api/quota error", err);
     return res.status(500).json({
       success: false,
       code: "quota_lookup_failed",
-      error: "Gagal memuat informasi kuota token harian.",
+      error: "Gagal memuat informasi akun dan kuota harian.",
     });
   }
-});
+}
+
+app.get("/api/me", handleAccountStatusAndQuota);
+app.get("/api/quota", handleAccountStatusAndQuota);
 
 // 6a. List User's Chats: GET /api/chats (#2, #3)
 app.get("/api/chats", async (req: Request, res: Response) => {
@@ -3700,43 +3798,74 @@ app.post(
 
     try {
       const { user } = await resolveRequestUser(req, log);
+      const userTier = getUserTier(user);
       let mediaPreflight: PreflightUserQuotaState | null = null;
-      if (user?.authenticated) {
-        mediaPreflight = await prefetchUserQuotaState(user.id);
-        const quotaCheck = checkTokenQuotaPreFlight(mediaPreflight, {
-          modelKey: "media",
-          requiredTokens: MEDIA_TOKEN_COST,
+
+      if (userTier === "super_admin") {
+        res.setHeader("X-Axioma-Remaining-Tokens", "unlimited");
+      } else {
+        const imgQuotaCheck = checkDailyMediaCountQuota({
+          tier: userTier,
+          userId: user?.id,
+          clientIp,
+          guestSessionId: user?.guestSessionId || user?.id,
+          mediaType: "image",
         });
-        res.setHeader("X-Axioma-Remaining-Tokens", String(quotaCheck.remainingTokens));
-        if (!quotaCheck.allowed) {
+        if (!imgQuotaCheck.allowed) {
           res.setHeader("Content-Type", "application/json; charset=utf-8");
           return res.status(429).json({
             success: false,
-            code: "QUOTA_EXCEEDED",
-            message: "Kuota token harian Anda telah habis.",
-            error: "Kuota token harian Anda telah habis.",
-            unit: quotaCheck.unit,
-            plan: quotaCheck.plan,
-            dailyLimit: quotaCheck.dailyLimit,
-            usedTokens: quotaCheck.usedTokens,
-            remainingTokens: quotaCheck.remainingTokens,
-            bonusTokens: quotaCheck.bonusTokens,
-            usagePercent: quotaCheck.usagePercent,
-            promptTokensUsed: quotaCheck.promptTokensUsed,
-            completionTokensUsed: quotaCheck.completionTokensUsed,
-            requiredTokens: quotaCheck.requiredTokens,
-            resetAt: quotaCheck.resetAt,
+            code: "quota_exceeded",
+            ...(imgQuotaCheck.requiresAuth ? { requiresAuth: true } : {}),
+            message: imgQuotaCheck.message || GUEST_QUOTA_EXCEEDED_MESSAGE,
+            error: imgQuotaCheck.message || GUEST_QUOTA_EXCEEDED_MESSAGE,
           });
         }
-      } else {
-        const guestQuota = checkGuestDailyImageQuota(clientIp || user?.id || "guest");
-        if (!guestQuota.allowed) {
-          res.setHeader("Content-Type", "application/json; charset=utf-8");
-          return res.status(429).json({
-            success: false,
-            code: "guest_image_limit",
-            error: `Batas pembuatan gambar mode tamu (${guestQuota.limit} gambar per hari) telah tercapai. Silakan masuk ke akun Anda untuk melanjutkan.`,
+
+        if (userTier === "user" && user?.authenticated) {
+          mediaPreflight = await prefetchUserQuotaState(user.id);
+          const quotaCheck = checkTokenQuotaPreFlight(mediaPreflight, {
+            modelKey: "media",
+            requiredTokens: MEDIA_TOKEN_COST,
           });
+          res.setHeader("X-Axioma-Remaining-Tokens", String(quotaCheck.remainingTokens));
+          if (!quotaCheck.allowed) {
+            res.setHeader("Content-Type", "application/json; charset=utf-8");
+            return res.status(429).json({
+              success: false,
+              code: "quota_exceeded",
+              message: USER_TOKEN_QUOTA_EXCEEDED_MESSAGE,
+              error: USER_TOKEN_QUOTA_EXCEEDED_MESSAGE,
+              unit: quotaCheck.unit,
+              plan: quotaCheck.plan,
+              dailyLimit: quotaCheck.dailyLimit,
+              usedTokens: quotaCheck.usedTokens,
+              remainingTokens: quotaCheck.remainingTokens,
+              bonusTokens: quotaCheck.bonusTokens,
+              usagePercent: quotaCheck.usagePercent,
+              promptTokensUsed: quotaCheck.promptTokensUsed,
+              completionTokensUsed: quotaCheck.completionTokensUsed,
+              requiredTokens: quotaCheck.requiredTokens,
+              resetAt: quotaCheck.resetAt,
+            });
+          }
+        } else if (userTier === "guest") {
+          const guestTokCheck = checkGuestTokenQuotaPreFlight({
+            clientIp,
+            guestSessionId: user?.guestSessionId || user?.id,
+            requiredTokens: MEDIA_TOKEN_COST,
+          });
+          res.setHeader("X-Axioma-Remaining-Tokens", String(guestTokCheck.remaining));
+          if (!guestTokCheck.allowed) {
+            res.setHeader("Content-Type", "application/json; charset=utf-8");
+            return res.status(429).json({
+              success: false,
+              code: "quota_exceeded",
+              requiresAuth: true,
+              message: GUEST_QUOTA_EXCEEDED_MESSAGE,
+              error: GUEST_QUOTA_EXCEEDED_MESSAGE,
+            });
+          }
         }
       }
 
@@ -3765,16 +3894,28 @@ app.post(
         });
       }
 
+      const rawRatio =
+        typeof req.body?.aspect_ratio === "string"
+          ? req.body.aspect_ratio
+          : typeof aspectRatio === "string"
+          ? aspectRatio
+          : undefined;
       const result = await generateMediaImage(routerOut.mediaPrompt, {
         originalPrompt: prompt,
-        aspectRatio: typeof aspectRatio === "string" ? aspectRatio : undefined,
+        aspectRatio: rawRatio,
         signal: abortController.signal,
       });
-      if (!user?.authenticated) {
-        recordGuestDailyImageUsage(clientIp || user?.id || "guest");
-      }
+
+      recordDailyMediaCountUsage({
+        tier: userTier,
+        userId: user?.id,
+        clientIp,
+        guestSessionId: user?.guestSessionId || user?.id,
+        mediaType: "image",
+      });
+
       let tokenSummary: TokenUsageSummary | null = null;
-      if (user?.authenticated) {
+      if (userTier === "user" && user?.authenticated) {
         const promptEst = Math.min(MEDIA_TOKEN_COST, estimateTokenCountFromChars(prompt.length));
         tokenSummary = recordTokenUsage(user.id, {
           modelKey: "media",
@@ -3785,12 +3926,24 @@ app.post(
           preflight: mediaPreflight,
         });
         res.setHeader("X-Axioma-Remaining-Tokens", String(tokenSummary.remainingTokens));
+      } else if (userTier === "guest") {
+        const promptEst = Math.min(MEDIA_TOKEN_COST, estimateTokenCountFromChars(prompt.length));
+        const gOut = recordGuestTokenUsage({
+          clientIp,
+          guestSessionId: user?.guestSessionId || user?.id,
+          promptTokens: promptEst,
+          completionTokens: Math.max(0, MEDIA_TOKEN_COST - promptEst),
+          totalTokens: MEDIA_TOKEN_COST,
+        });
+        res.setHeader("X-Axioma-Remaining-Tokens", String(gOut.remaining));
       }
+
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       return res.status(200).json({
         success: true,
         url: result.url,
         imageUrl: result.url,
+        aspectRatio: result.aspectRatio,
         mediaType: "image",
         mediaTitle: routerOut.mediaTitle,
         source: result.source,
@@ -3852,18 +4005,6 @@ app.post(
       });
     }
 
-    if (!isVideoGenerationEnabled()) {
-      res.setHeader("Content-Type", "application/json; charset=utf-8");
-      return res.status(200).json({
-        success: true,
-        mediaType: "none",
-        videoDisabled: true,
-        assistantReply: VIDEO_DISABLED_USER_MESSAGE,
-        data: VIDEO_DISABLED_USER_MESSAGE,
-        message: VIDEO_DISABLED_USER_MESSAGE,
-      });
-    }
-
     const abortController = new AbortController();
     res.on("close", () => {
       if (!res.writableFinished) {
@@ -3873,33 +4014,69 @@ app.post(
 
     try {
       const { user } = await resolveRequestUser(req, log);
-      let mediaPreflight: PreflightUserQuotaState | null = null;
-      if (user?.authenticated) {
-        mediaPreflight = await prefetchUserQuotaState(user.id);
-        const quotaCheck = checkTokenQuotaPreFlight(mediaPreflight, {
-          modelKey: "media",
-          requiredTokens: MEDIA_TOKEN_COST,
+      const userTier = getUserTier(user);
+
+      if (!canExecuteVideoGeneration(userTier)) {
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        return res.status(200).json({
+          success: true,
+          mediaType: "none",
+          videoDisabled: true,
+          assistantReply: VIDEO_DISABLED_USER_MESSAGE,
+          data: VIDEO_DISABLED_USER_MESSAGE,
+          message: VIDEO_DISABLED_USER_MESSAGE,
         });
-        res.setHeader("X-Axioma-Remaining-Tokens", String(quotaCheck.remainingTokens));
-        if (!quotaCheck.allowed) {
+      }
+
+      let mediaPreflight: PreflightUserQuotaState | null = null;
+      if (userTier === "super_admin") {
+        res.setHeader("X-Axioma-Remaining-Tokens", "unlimited");
+      } else {
+        const vidQuotaCheck = checkDailyMediaCountQuota({
+          tier: userTier,
+          userId: user?.id,
+          clientIp,
+          guestSessionId: user?.guestSessionId || user?.id,
+          mediaType: "video",
+        });
+        if (!vidQuotaCheck.allowed) {
           res.setHeader("Content-Type", "application/json; charset=utf-8");
           return res.status(429).json({
             success: false,
-            code: "QUOTA_EXCEEDED",
-            message: "Kuota token harian Anda telah habis.",
-            error: "Kuota token harian Anda telah habis.",
-            unit: quotaCheck.unit,
-            plan: quotaCheck.plan,
-            dailyLimit: quotaCheck.dailyLimit,
-            usedTokens: quotaCheck.usedTokens,
-            remainingTokens: quotaCheck.remainingTokens,
-            bonusTokens: quotaCheck.bonusTokens,
-            usagePercent: quotaCheck.usagePercent,
-            promptTokensUsed: quotaCheck.promptTokensUsed,
-            completionTokensUsed: quotaCheck.completionTokensUsed,
-            requiredTokens: quotaCheck.requiredTokens,
-            resetAt: quotaCheck.resetAt,
+            code: "quota_exceeded",
+            ...(vidQuotaCheck.requiresAuth ? { requiresAuth: true } : {}),
+            message: vidQuotaCheck.message || GUEST_QUOTA_EXCEEDED_MESSAGE,
+            error: vidQuotaCheck.message || GUEST_QUOTA_EXCEEDED_MESSAGE,
           });
+        }
+
+        if (userTier === "user" && user?.authenticated) {
+          mediaPreflight = await prefetchUserQuotaState(user.id);
+          const quotaCheck = checkTokenQuotaPreFlight(mediaPreflight, {
+            modelKey: "media",
+            requiredTokens: MEDIA_TOKEN_COST,
+          });
+          res.setHeader("X-Axioma-Remaining-Tokens", String(quotaCheck.remainingTokens));
+          if (!quotaCheck.allowed) {
+            res.setHeader("Content-Type", "application/json; charset=utf-8");
+            return res.status(429).json({
+              success: false,
+              code: "quota_exceeded",
+              message: USER_TOKEN_QUOTA_EXCEEDED_MESSAGE,
+              error: USER_TOKEN_QUOTA_EXCEEDED_MESSAGE,
+              unit: quotaCheck.unit,
+              plan: quotaCheck.plan,
+              dailyLimit: quotaCheck.dailyLimit,
+              usedTokens: quotaCheck.usedTokens,
+              remainingTokens: quotaCheck.remainingTokens,
+              bonusTokens: quotaCheck.bonusTokens,
+              usagePercent: quotaCheck.usagePercent,
+              promptTokensUsed: quotaCheck.promptTokensUsed,
+              completionTokensUsed: quotaCheck.completionTokensUsed,
+              requiredTokens: quotaCheck.requiredTokens,
+              resetAt: quotaCheck.resetAt,
+            });
+          }
         }
       }
 
@@ -3932,17 +4109,32 @@ app.post(
         (typeof req.body?.job_id === "string" && req.body.job_id.trim()) ||
         (typeof req.body?.message_id === "string" && req.body.message_id.trim()) ||
         randomUUID();
+      const rawRatio =
+        typeof req.body?.aspect_ratio === "string"
+          ? req.body.aspect_ratio
+          : typeof aspectRatio === "string"
+          ? aspectRatio
+          : undefined;
       const result = await generateMediaVideo(routerOut.mediaPrompt, {
         originalPrompt: prompt,
-        aspectRatio: typeof aspectRatio === "string" ? aspectRatio : undefined,
+        aspectRatio: rawRatio,
         jobId: boundJobId,
         messageId:
           (typeof req.body?.message_id === "string" && req.body.message_id.trim()) || boundJobId,
         userId: user?.id,
         signal: abortController.signal,
       });
+
+      recordDailyMediaCountUsage({
+        tier: userTier,
+        userId: user?.id,
+        clientIp,
+        guestSessionId: user?.guestSessionId || user?.id,
+        mediaType: "video",
+      });
+
       let tokenSummary: TokenUsageSummary | null = null;
-      if (user?.authenticated) {
+      if (userTier === "user" && user?.authenticated) {
         const promptEst = Math.min(MEDIA_TOKEN_COST, estimateTokenCountFromChars(prompt.length));
         tokenSummary = recordTokenUsage(user.id, {
           modelKey: "media",
@@ -3962,6 +4154,7 @@ app.post(
         message_id: result.messageId,
         video_url: result.videoUrl,
         videoUrl: result.videoUrl,
+        aspectRatio: result.aspectRatio,
         mediaType: "video",
         mediaTitle: routerOut.mediaTitle,
         detectedLanguage: routerOut.detectedLanguage,
@@ -4049,7 +4242,7 @@ app.post(
       });
     }
 
-    if (!canConsumeDailyGeminiQuota()) {
+    if (!canConsumeDailyGeminiQuota(req)) {
       return res.status(503).json({
         success: false,
         code: "daily_quota_exceeded",
@@ -4154,7 +4347,7 @@ app.post(
       });
     }
 
-    if (!canConsumeDailyGeminiQuota()) {
+    if (!canConsumeDailyGeminiQuota(req)) {
       return res.status(503).json({
         success: false,
         code: "daily_quota_exceeded",
@@ -4245,7 +4438,7 @@ app.post(
       });
     }
 
-    if (!canConsumeDailyGeminiQuota()) {
+    if (!canConsumeDailyGeminiQuota(req)) {
       return res.status(503).json({
         success: false,
         code: "daily_quota_exceeded",
@@ -4497,7 +4690,7 @@ app.post(
       });
     }
 
-    if (!canConsumeDailyGeminiQuota()) {
+    if (!canConsumeDailyGeminiQuota(req)) {
       return res.status(503).json({
         success: false,
         code: "daily_quota_exceeded",
@@ -4609,7 +4802,7 @@ app.post(
       });
     }
 
-    if (!canConsumeDailyGeminiQuota()) {
+    if (!canConsumeDailyGeminiQuota(req)) {
       return res.status(503).json({
         success: false,
         code: "daily_quota_exceeded",
@@ -4765,7 +4958,7 @@ app.post(
       });
     }
 
-    if (!canConsumeDailyGeminiQuota()) {
+    if (!canConsumeDailyGeminiQuota(req)) {
       return res.status(503).json({
         success: false,
         code: "daily_quota_exceeded",
@@ -4962,7 +5155,7 @@ app.post(
     const language =
       typeof req.body?.language === "string" ? req.body.language.trim() : undefined;
 
-    if (!canConsumeDailyGeminiQuota()) {
+    if (!canConsumeDailyGeminiQuota(req)) {
       return res.status(503).json({
         success: false,
         code: "daily_quota_exceeded",
@@ -5129,7 +5322,7 @@ app.post(
       });
     }
 
-    if (!canConsumeDailyGeminiQuota()) {
+    if (!canConsumeDailyGeminiQuota(req)) {
       return res.status(503).json({
         success: false,
         code: "daily_quota_exceeded",
@@ -5295,7 +5488,7 @@ app.post(
       });
     }
 
-    if (!canConsumeDailyGeminiQuota()) {
+    if (!canConsumeDailyGeminiQuota(req)) {
       return res.status(503).json({
         success: false,
         code: "daily_quota_exceeded",
@@ -5490,11 +5683,12 @@ app.post(
       if (res.headersSent) {
         if (sseStarted && !res.writableEnded) {
           try {
-            const errText = body.error || "Terjadi kesalahan.";
+            const errText = body.message || body.error || "Terjadi kesalahan.";
             res.write(
               `data: ${JSON.stringify({
                 type: "error",
                 code: body.code || "error",
+                ...(body.requiresAuth ? { requiresAuth: true } : {}),
                 error: errText,
                 message: errText,
                 ...(safeDebugReason ? { debugReason: safeDebugReason } : {}),
@@ -5516,6 +5710,57 @@ app.post(
       res.status(status).json(
         safeDebugReason ? { ...body, debugReason: safeDebugReason } : body
       );
+    };
+
+    const sendQuotaExceededError = (params: {
+      requiresAuth?: boolean;
+      message: string;
+      extra?: Record<string, unknown>;
+    }) => {
+      stopHeartbeat();
+      if (wantsStream && !res.headersSent) {
+        sseStarted = true;
+        req.socket?.setNoDelay?.(true);
+        res.socket?.setNoDelay?.(true);
+        res.status(200);
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+        res.setHeader("Content-Encoding", "identity");
+        res.flushHeaders?.();
+        res.write(`: ${" ".repeat(2048)}\n\n`);
+        flushSseSocket();
+      }
+      if (sseStarted && !res.writableEnded) {
+        try {
+          res.write(
+            `data: ${JSON.stringify({
+              type: "error",
+              code: "quota_exceeded",
+              ...(params.requiresAuth ? { requiresAuth: true } : {}),
+              message: params.message,
+              error: params.message,
+              ...(params.extra || {}),
+            })}\n\n`
+          );
+          res.end();
+        } catch {
+          // Client already closed socket
+        }
+        return;
+      }
+      if (!res.headersSent) {
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.status(429).json({
+          success: false,
+          code: "quota_exceeded",
+          ...(params.requiresAuth ? { requiresAuth: true } : {}),
+          message: params.message,
+          error: params.message,
+          ...(params.extra || {}),
+        } as any);
+      }
     };
 
     let watchdog: ReturnType<typeof setTimeout> | null = null;
@@ -5557,26 +5802,32 @@ app.post(
         });
       }
 
-      // 2. Enforce BOTH per-user AND per-IP sliding-window rate limits (#3, #9)
+      const userTier = getUserTier(user);
       const clientIp = getClientIp(req);
-      const rateStatus = checkMessageRateLimits(user.id, clientIp);
-      res.setHeader("X-RateLimit-Limit", String(rateStatus.limit));
-      res.setHeader("X-RateLimit-Remaining", String(rateStatus.remaining));
 
-      if (!rateStatus.allowed) {
-        res.setHeader("Retry-After", String(rateStatus.retryAfterSec));
-        log.warn(
-          `RATE_LIMIT exceeded (${rateStatus.limitedBy}) user=${user.id} ip=${clientIp} (retryAfter=${rateStatus.retryAfterSec}s)`
-        );
-        const reasonText =
-          rateStatus.limitedBy === "ip"
-            ? `Terlalu banyak permintaan dari alamat jaringan Anda (maksimal ${rateStatus.limit} pesan per menit).`
-            : `Terlalu banyak pesan dikirim (maksimal ${rateStatus.limit} pesan per menit).`;
-        return sendJson(429, {
-          success: false,
-          code: "rate_limited",
-          error: `${reasonText} Silakan tunggu ${rateStatus.retryAfterSec} detik lalu coba lagi.`,
-        });
+      // 2. Enforce BOTH per-user AND per-IP sliding-window rate limits (bypassed 100% for Super Admin)
+      if (userTier !== "super_admin") {
+        const rateStatus = checkMessageRateLimits(user.id, clientIp);
+        res.setHeader("X-RateLimit-Limit", String(rateStatus.limit));
+        res.setHeader("X-RateLimit-Remaining", String(rateStatus.remaining));
+
+        if (!rateStatus.allowed) {
+          res.setHeader("Retry-After", String(rateStatus.retryAfterSec));
+          log.warn(
+            `RATE_LIMIT exceeded (${rateStatus.limitedBy}) user=${user.id} ip=${clientIp} (retryAfter=${rateStatus.retryAfterSec}s)`
+          );
+          const reasonText =
+            rateStatus.limitedBy === "ip"
+              ? `Terlalu banyak permintaan dari alamat jaringan Anda (maksimal ${rateStatus.limit} pesan per menit).`
+              : `Terlalu banyak pesan dikirim (maksimal ${rateStatus.limit} pesan per menit).`;
+          return sendJson(429, {
+            success: false,
+            code: "rate_limited",
+            error: `${reasonText} Silakan tunggu ${rateStatus.retryAfterSec} detik lalu coba lagi.`,
+          });
+        }
+      } else {
+        res.setHeader("X-Axioma-Remaining-Tokens", "unlimited");
       }
 
       // 2b. Extract Cloudflare Turnstile token (verified in parallel with quota & chat history below) (#9)
@@ -5702,7 +5953,7 @@ app.post(
       activeChatStreams.set(trimmedChatId, requestController);
 
       // 3. Enforce Global Daily Gemini Call Limit before DB/AI execution (#3)
-      if (!canConsumeDailyGeminiQuota()) {
+      if (!canConsumeDailyGeminiQuota(req)) {
         const quotaSnap = getDailyGeminiUsageSnapshot();
         log.warn(
           `DAILY_GEMINI_LIMIT reached (${quotaSnap.count}/${quotaSnap.limit}) on ${quotaSnap.date}`
@@ -5744,8 +5995,10 @@ app.post(
           : "id, title, created_at, user_id";
 
       const [turnstileStatus, preflightQuota, chatResult, historyResult] = await Promise.all([
-        verifyTurnstileUser(user.id, clientIp, turnstileToken),
-        !isGuestMode && user.authenticated
+        userTier === "super_admin"
+          ? Promise.resolve<{ success: boolean; code?: string; error?: string }>({ success: true })
+          : verifyTurnstileUser(user.id, clientIp, turnstileToken),
+        userTier === "user" && !isGuestMode && user.authenticated
           ? prefetchUserQuotaState(user.id)
           : Promise.resolve<PreflightUserQuotaState | null>(null),
         !isGuestMode
@@ -5822,8 +6075,8 @@ app.post(
           });
         }
 
-        // 3b. Pre-check per-user daily token quota before streaming starts (actual deduction happens after generation completes)
-        if (user.authenticated && preflightQuota) {
+        // 3b. Pre-check per-user daily token quota before streaming starts (bypassed 100% for Super Admin)
+        if (userTier === "user" && user.authenticated && preflightQuota) {
           const preExplicitMediaMode = (req.body as any)?.media_mode;
           const preMediaIntent =
             preExplicitMediaMode === "image" || preExplicitMediaMode === "video"
@@ -5842,24 +6095,22 @@ app.post(
           });
           res.setHeader("X-Axioma-Remaining-Tokens", String(quotaCheck.remainingTokens));
           if (!quotaCheck.allowed) {
-            stopHeartbeat();
-            res.setHeader("Content-Type", "application/json; charset=utf-8");
-            return res.status(429).json({
-              success: false,
-              code: "QUOTA_EXCEEDED",
-              message: "Kuota token harian Anda telah habis.",
-              error: "Kuota token harian Anda telah habis.",
-              unit: quotaCheck.unit,
-              plan: quotaCheck.plan,
-              dailyLimit: quotaCheck.dailyLimit,
-              usedTokens: quotaCheck.usedTokens,
-              remainingTokens: quotaCheck.remainingTokens,
-              bonusTokens: quotaCheck.bonusTokens,
-              usagePercent: quotaCheck.usagePercent,
-              promptTokensUsed: quotaCheck.promptTokensUsed,
-              completionTokensUsed: quotaCheck.completionTokensUsed,
-              requiredTokens: quotaCheck.requiredTokens,
-              resetAt: quotaCheck.resetAt,
+            return sendQuotaExceededError({
+              requiresAuth: false,
+              message: USER_TOKEN_QUOTA_EXCEEDED_MESSAGE,
+              extra: {
+                unit: quotaCheck.unit,
+                plan: quotaCheck.plan,
+                dailyLimit: quotaCheck.dailyLimit,
+                usedTokens: quotaCheck.usedTokens,
+                remainingTokens: quotaCheck.remainingTokens,
+                bonusTokens: quotaCheck.bonusTokens,
+                usagePercent: quotaCheck.usagePercent,
+                promptTokensUsed: quotaCheck.promptTokensUsed,
+                completionTokensUsed: quotaCheck.completionTokensUsed,
+                requiredTokens: quotaCheck.requiredTokens,
+                resetAt: quotaCheck.resetAt,
+              },
             });
           }
         }
@@ -5910,7 +6161,20 @@ app.post(
           log.info(`STEP1 created new chat row title_length=${chatTitle.length}`);
         }
       } else {
-        // GUEST MODE: bypass all database operations
+        // GUEST MODE: pre-check daily guest token quota (`GUEST_DAILY_TOKENS`) & bypass DB persistence
+        const guestTokPre = checkGuestTokenQuotaPreFlight({
+          clientIp,
+          guestSessionId: user.guestSessionId || user.id,
+          requiredTokens: 50,
+        });
+        res.setHeader("X-Axioma-Remaining-Tokens", String(guestTokPre.remaining));
+        if (!guestTokPre.allowed) {
+          return sendQuotaExceededError({
+            requiresAuth: true,
+            message: GUEST_QUOTA_EXCEEDED_MESSAGE,
+          });
+        }
+
         log.info(`STEP1 Guest mode: bypassing database for chat_id=${trimmedChatId}`);
         chatTitle = hasContent ? makeChatTitle(userContent) : DEFAULT_CHAT_TITLE;
         historyRows = Array.isArray(req.body?.history)
@@ -6191,8 +6455,49 @@ app.post(
       let mediaVideoJobId: string | undefined;
       let mediaImageUrl: string | undefined;
       let mediaVideoUrl: string | undefined;
+      let mediaAspectRatio: string | undefined;
       let mediaResultType: "image" | "video" | undefined;
       let mediaResultTitle: string | undefined;
+      let finalAiMessageId: string = preGeneratedAiMsgId;
+      let aiMessagePersistedEarly = false;
+
+      const persistAiMessageBeforeMediaEmit = async (contentToSave: string): Promise<boolean> => {
+        if (isGuestMode || aiMessagePersistedEarly) {
+          return true;
+        }
+        const tStep4Early = Date.now();
+        const { id: insertedMessageId, error: aiInsertError } = await insertAiMessageRow(
+          trimmedChatId,
+          contentToSave,
+          agentProfile,
+          preGeneratedAiMsgId
+        );
+        stageTimings.db_ai_msg_ms = Date.now() - tStep4Early;
+        if (aiInsertError) {
+          const isFkChatDeleted =
+            String(aiInsertError.code) === "23503" ||
+            String(aiInsertError.message || "").toLowerCase().includes("foreign key");
+          if (signal.aborted || isFkChatDeleted) {
+            log.info(`Chat ${trimmedChatId} deleted during media stream; skipping AI message insert cleanly`);
+            stopHeartbeat();
+            if (sseStarted && !res.writableEnded) {
+              res.end();
+            }
+            return false;
+          }
+          log.error("Early Supabase AI media message insert error", aiInsertError);
+          sendJson(500, {
+            success: false,
+            code: "database_error",
+            error: `Gagal menyimpan balasan AI: ${aiInsertError.message}`,
+          });
+          return false;
+        }
+        finalAiMessageId = insertedMessageId || preGeneratedAiMsgId;
+        aiMessagePersistedEarly = true;
+        touchChatUpdatedAt(trimmedChatId);
+        return true;
+      };
 
       const ensureSseStreamStarted = () => {
         if (sseStarted || res.headersSent) return;
@@ -6254,7 +6559,13 @@ app.post(
       const isVideoRequest = routedMediaDecision?.mediaType === "video";
 
       // Ensure full MEDIA_TOKEN_COST quota is available when router detects a multilingual or follow-up media request
-      if ((isImageRequest || isVideoRequest) && !isGuestMode && user.authenticated && preflightQuota) {
+      if (
+        (isImageRequest || (isVideoRequest && canExecuteVideoGeneration(userTier))) &&
+        userTier === "user" &&
+        !isGuestMode &&
+        user.authenticated &&
+        preflightQuota
+      ) {
         activeQuotaModelKey = "media";
         const mediaQuotaCheck = checkTokenQuotaPreFlight(preflightQuota, {
           modelKey: "media",
@@ -6264,24 +6575,22 @@ app.post(
           res.setHeader("X-Axioma-Remaining-Tokens", String(mediaQuotaCheck.remainingTokens));
         }
         if (!mediaQuotaCheck.allowed) {
-          stopHeartbeat();
-          res.setHeader("Content-Type", "application/json; charset=utf-8");
-          return res.status(429).json({
-            success: false,
-            code: "QUOTA_EXCEEDED",
-            message: "Kuota token harian Anda telah habis.",
-            error: "Kuota token harian Anda telah habis.",
-            unit: mediaQuotaCheck.unit,
-            plan: mediaQuotaCheck.plan,
-            dailyLimit: mediaQuotaCheck.dailyLimit,
-            usedTokens: mediaQuotaCheck.usedTokens,
-            remainingTokens: mediaQuotaCheck.remainingTokens,
-            bonusTokens: mediaQuotaCheck.bonusTokens,
-            usagePercent: mediaQuotaCheck.usagePercent,
-            promptTokensUsed: mediaQuotaCheck.promptTokensUsed,
-            completionTokensUsed: mediaQuotaCheck.completionTokensUsed,
-            requiredTokens: mediaQuotaCheck.requiredTokens,
-            resetAt: mediaQuotaCheck.resetAt,
+          return sendQuotaExceededError({
+            requiresAuth: false,
+            message: USER_TOKEN_QUOTA_EXCEEDED_MESSAGE,
+            extra: {
+              unit: mediaQuotaCheck.unit,
+              plan: mediaQuotaCheck.plan,
+              dailyLimit: mediaQuotaCheck.dailyLimit,
+              usedTokens: mediaQuotaCheck.usedTokens,
+              remainingTokens: mediaQuotaCheck.remainingTokens,
+              bonusTokens: mediaQuotaCheck.bonusTokens,
+              usagePercent: mediaQuotaCheck.usagePercent,
+              promptTokensUsed: mediaQuotaCheck.promptTokensUsed,
+              completionTokensUsed: mediaQuotaCheck.completionTokensUsed,
+              requiredTokens: mediaQuotaCheck.requiredTokens,
+              resetAt: mediaQuotaCheck.resetAt,
+            },
           });
         }
       }
@@ -6310,266 +6619,330 @@ app.post(
         }
       } else {
         const executeChatImageGeneration = async (params: {
-        cleanPrompt: string;
-        aspectRatio?: string;
-        mediaTitle?: string;
-        detectedLang?: string;
-        assistantReply?: string;
-      }): Promise<boolean> => {
-        const lang = params.detectedLang || "id";
-        if (isGuestMode || !user.authenticated) {
-          const guestQuota = checkGuestDailyImageQuota(clientIp || user.id || "guest");
-          if (!guestQuota.allowed) {
-            sendJson(429, {
-              success: false,
-              code: "guest_image_limit",
-              error: `Batas pembuatan gambar mode tamu (${guestQuota.limit} gambar per hari) telah tercapai. Silakan masuk ke akun Anda untuk melanjutkan.`,
+          cleanPrompt: string;
+          aspectRatio?: string;
+          mediaTitle?: string;
+          detectedLang?: string;
+          assistantReply?: string;
+        }): Promise<boolean> => {
+          const lang = params.detectedLang || "id";
+          const imgQuotaCheck = checkDailyMediaCountQuota({
+            tier: userTier,
+            userId: user.id,
+            clientIp,
+            guestSessionId: user.guestSessionId || user.id,
+            mediaType: "image",
+          });
+          if (!imgQuotaCheck.allowed) {
+            sendQuotaExceededError({
+              requiresAuth: imgQuotaCheck.requiresAuth,
+              message: imgQuotaCheck.message || GUEST_QUOTA_EXCEEDED_MESSAGE,
             });
             return false;
           }
-        }
 
-        const activeImgModel = getActiveImageModelName();
-        log.info(
-          `STEP3 IMAGE generation (lang=${lang}, model=${activeImgModel}) title="${
-            params.mediaTitle || ""
-          }" prompt="${params.cleanPrompt.slice(0, 70)}..."`
-        );
-        modelUsed = activeImgModel;
-
-        if (wantsStream) {
-          ensureSseStreamStarted();
-          writeSseEvent({
-            type: "status",
-            mediaType: "image",
-            text: "Menyiapkan gambar...",
-          });
-        }
-
-        resetWatchdog(REQUEST_WATCHDOG_MS);
-        try {
-          const imgOut = await generateActiveImage(params.cleanPrompt, params.aspectRatio, {
-            signal,
-          });
-          if (isGuestMode || !user.authenticated) {
-            recordGuestDailyImageUsage(clientIp || user.id || "guest");
-          }
-          mediaPromptClean = params.cleanPrompt;
-          mediaRevisedPrompt = params.cleanPrompt;
-          mediaDetectedLanguage = lang;
-          mediaAssistantReply =
-            params.assistantReply || buildLocalizedMediaFallbackReply(lang, "image", "ok");
-          mediaImageUrl = imgOut.url;
-          mediaResultType = "image";
-
-          const cleanedSubj =
-            (params.mediaTitle || "Visual")
-              .replace(/[\r\n\[\]]+/g, " ")
-              .trim()
-              .slice(0, 80) || "Visual";
-          mediaResultTitle = cleanedSubj;
-
-          aiResponseText = `${mediaAssistantReply}\n\n![${cleanedSubj}](${imgOut.url})`;
-
-          chatMediaContextMap.set(trimmedChatId, {
-            lastMediaType: "image",
-            lastMediaPrompt: mediaPromptClean,
-            detectedLanguage: mediaDetectedLanguage,
-            lastMediaUrl: imgOut.url.startsWith("data:") ? undefined : imgOut.url,
-            messageId: preGeneratedAiMsgId,
-            updatedAt: Date.now(),
-          });
-
-          if (wantsStream) {
-            writeSseEvent({
-              type: "image",
-              mediaType: "image",
-              imageUrl: imgOut.url,
-              url: imgOut.url,
-              mediaTitle: cleanedSubj,
-              mediaPrompt: mediaPromptClean,
-              revisedPrompt: mediaRevisedPrompt,
-              detectedLanguage: mediaDetectedLanguage,
-              assistantReply: mediaAssistantReply,
-              ai_message_id: preGeneratedAiMsgId,
-              message_id: preGeneratedAiMsgId,
-            });
-            writeSseEvent({
-              type: "chunk",
-              text: imgOut.url.startsWith("data:") ? mediaAssistantReply : aiResponseText,
-              imageUrl: imgOut.url,
-              mediaType: "image",
-              mediaTitle: cleanedSubj,
-              mediaPrompt: mediaPromptClean,
-              revisedPrompt: mediaRevisedPrompt,
-              detectedLanguage: mediaDetectedLanguage,
-              assistantReply: mediaAssistantReply,
-              ai_message_id: preGeneratedAiMsgId,
-            });
-          }
-          return true;
-        } catch (mediaErr: any) {
-          const classified = classifyAndLogGeminiMediaError(
-            mediaErr,
-            "image",
-            activeImgModel
+          const resolvedRatio = normalizeImageAspectRatio(params.aspectRatio, params.cleanPrompt);
+          const activeImgModel = getActiveImageModelName();
+          log.info(
+            `STEP3 IMAGE generation (tier=${userTier}, lang=${lang}, model=${activeImgModel}, ratio=${resolvedRatio}) title="${
+              params.mediaTitle || ""
+            }" prompt="${params.cleanPrompt.slice(0, 70)}..."`
           );
-          log.error("STEP3 IMAGE generation failed", classified.debugReason);
-          sendJson(classified.httpStatus, {
-            success: false,
-            code: classified.code,
-            error: classified.userMessage,
-            ...(!IS_PRODUCTION ? { debugReason: classified.debugReason } : {}),
-          });
-          return false;
-        }
-      };
+          modelUsed = activeImgModel;
 
-      const executeChatVideoGeneration = async (params: {
-        cleanPrompt: string;
-        aspectRatio?: string;
-        mediaTitle?: string;
-        detectedLang?: string;
-        assistantReply?: string;
-      }): Promise<boolean> => {
-        const lang = params.detectedLang || "id";
-
-        if (!isVideoGenerationEnabled()) {
-          log.info("STEP3 Video generation disabled via VIDEO_GENERATION_ENABLED !== true; returning friendly notice");
-          activeQuotaModelKey = resolveQuotaModelKey({
-            agentId: agentProfile.id,
-            engineMode: (req.body as any)?.engine_mode,
-            isMedia: false,
-          });
-          aiResponseText = VIDEO_DISABLED_USER_MESSAGE;
-          mediaDetectedLanguage = lang;
           if (wantsStream) {
             ensureSseStreamStarted();
-            streamedTextSoFar = aiResponseText;
             writeSseEvent({
-              type: "chunk",
-              text: aiResponseText,
-              detectedLanguage: mediaDetectedLanguage,
-              ai_message_id: preGeneratedAiMsgId,
+              type: "media_status",
+              mediaType: "image",
+              status: "generating",
+              aspectRatio: resolvedRatio,
+              prompt: params.cleanPrompt,
+              stage: "Merender visual beresolusi tinggi...",
+              text: "Merender visual beresolusi tinggi...",
             });
           }
-          return true;
-        }
-        log.info(
-          `STEP3 Native Gemini Veo VIDEO generation (lang=${lang}, model=${getActiveGeminiVideoModel()}) prompt="${params.cleanPrompt.slice(
-            0,
-            70
-          )}..."`
-        );
-        modelUsed = getActiveGeminiVideoModel();
-        mediaVideoJobId = preGeneratedAiMsgId;
 
-        if (wantsStream) {
-          ensureSseStreamStarted();
-          writeSseEvent({
-            type: "status",
+          resetWatchdog(REQUEST_WATCHDOG_MS);
+          try {
+            const imgOut = await generateActiveImage(params.cleanPrompt, resolvedRatio, {
+              signal,
+            });
+            recordDailyMediaCountUsage({
+              tier: userTier,
+              userId: user.id,
+              clientIp,
+              guestSessionId: user.guestSessionId || user.id,
+              mediaType: "image",
+            });
+
+            mediaPromptClean = params.cleanPrompt;
+            mediaRevisedPrompt = params.cleanPrompt;
+            mediaDetectedLanguage = lang;
+            mediaAssistantReply =
+              params.assistantReply || buildLocalizedMediaFallbackReply(lang, "image", "ok");
+            mediaImageUrl = imgOut.url;
+            mediaAspectRatio = imgOut.aspectRatio;
+            mediaResultType = "image";
+
+            const cleanedSubj =
+              (params.mediaTitle || "Visual")
+                .replace(/[\r\n\[\]]+/g, " ")
+                .trim()
+                .slice(0, 80) || "Visual";
+            mediaResultTitle = cleanedSubj;
+
+            aiResponseText = `${mediaAssistantReply}\n\n![${cleanedSubj}](${imgOut.url})`;
+
+            chatMediaContextMap.set(trimmedChatId, {
+              lastMediaType: "image",
+              lastMediaPrompt: mediaPromptClean,
+              detectedLanguage: mediaDetectedLanguage,
+              lastMediaUrl: imgOut.url.startsWith("data:") ? undefined : imgOut.url,
+              messageId: preGeneratedAiMsgId,
+              updatedAt: Date.now(),
+            });
+
+            // Persist to Supabase BEFORE emitting SSE `media` event
+            const savedOk = await persistAiMessageBeforeMediaEmit(aiResponseText);
+            if (!savedOk) return false;
+
+            if (wantsStream) {
+              writeSseEvent({
+                type: "media",
+                mediaType: "image",
+                url: imgOut.url,
+                imageUrl: imgOut.url,
+                prompt: mediaPromptClean,
+                aspectRatio: imgOut.aspectRatio,
+                mediaTitle: cleanedSubj,
+                mediaPrompt: mediaPromptClean,
+                revisedPrompt: mediaRevisedPrompt,
+                detectedLanguage: mediaDetectedLanguage,
+                assistantReply: mediaAssistantReply,
+                ai_message_id: finalAiMessageId,
+                message_id: finalAiMessageId,
+              });
+              writeSseEvent({
+                type: "chunk",
+                text: imgOut.url.startsWith("data:") ? mediaAssistantReply : aiResponseText,
+                imageUrl: imgOut.url,
+                aspectRatio: imgOut.aspectRatio,
+                mediaType: "image",
+                mediaTitle: cleanedSubj,
+                mediaPrompt: mediaPromptClean,
+                revisedPrompt: mediaRevisedPrompt,
+                detectedLanguage: mediaDetectedLanguage,
+                assistantReply: mediaAssistantReply,
+                ai_message_id: finalAiMessageId,
+              });
+            }
+            return true;
+          } catch (mediaErr: any) {
+            const classified = classifyAndLogGeminiMediaError(
+              mediaErr,
+              "image",
+              activeImgModel
+            );
+            log.error("STEP3 IMAGE generation failed", classified.debugReason);
+            sendJson(classified.httpStatus, {
+              success: false,
+              code: classified.code,
+              error: classified.userMessage,
+              ...(!IS_PRODUCTION ? { debugReason: classified.debugReason } : {}),
+            });
+            return false;
+          }
+        };
+
+        const executeChatVideoGeneration = async (params: {
+          cleanPrompt: string;
+          aspectRatio?: string;
+          durationSeconds?: number;
+          mediaTitle?: string;
+          detectedLang?: string;
+          assistantReply?: string;
+        }): Promise<boolean> => {
+          const lang = params.detectedLang || "id";
+
+          if (!canExecuteVideoGeneration(userTier)) {
+            log.info(
+              `STEP3 Video generation disabled for tier=${userTier} (VIDEO_GENERATION_ENABLED !== true); returning friendly notice`
+            );
+            activeQuotaModelKey = resolveQuotaModelKey({
+              agentId: agentProfile.id,
+              engineMode: (req.body as any)?.engine_mode,
+              isMedia: false,
+            });
+            aiResponseText = VIDEO_DISABLED_USER_MESSAGE;
+            mediaDetectedLanguage = lang;
+            if (wantsStream) {
+              ensureSseStreamStarted();
+              streamedTextSoFar = aiResponseText;
+              writeSseEvent({
+                type: "chunk",
+                text: aiResponseText,
+                detectedLanguage: mediaDetectedLanguage,
+                ai_message_id: preGeneratedAiMsgId,
+              });
+            }
+            return true;
+          }
+
+          const vidQuotaCheck = checkDailyMediaCountQuota({
+            tier: userTier,
+            userId: user.id,
+            clientIp,
+            guestSessionId: user.guestSessionId || user.id,
             mediaType: "video",
-            progress: 8,
-            text: "Memulai perenderan video...",
           });
-        }
+          if (!vidQuotaCheck.allowed) {
+            sendQuotaExceededError({
+              requiresAuth: vidQuotaCheck.requiresAuth,
+              message: vidQuotaCheck.message || GUEST_QUOTA_EXCEEDED_MESSAGE,
+            });
+            return false;
+          }
 
-        // Allow up to 3.5 minutes watchdog headroom for Veo polling, extended on each poll tick
-        resetWatchdog(210_000);
-        try {
-          const videoOut = await generateVideoWithGemini(
-            params.cleanPrompt,
-            params.aspectRatio,
-            (progressInfo) => {
-              resetWatchdog(STREAM_WATCHDOG_EXTENSION_MS);
-              if (wantsStream && sseStarted && !res.writableEnded && !clientDisconnected) {
-                try {
-                  res.write(": veo-poll-heartbeat\n\n");
-                  flushSseSocket();
-                } catch {}
-                writeSseEvent({
-                  type: "status",
-                  mediaType: "video",
-                  progress: progressInfo.percent,
-                  text: progressInfo.message,
-                });
-              }
-            },
-            { signal }
+          const resolvedRatio = normalizeVideoAspectRatio(params.aspectRatio, params.cleanPrompt);
+          log.info(
+            `STEP3 Native Gemini Veo VIDEO generation (tier=${userTier}, lang=${lang}, model=${getActiveGeminiVideoModel()}, ratio=${resolvedRatio}) prompt="${params.cleanPrompt.slice(
+              0,
+              70
+            )}..."`
           );
-
-          const videoUrl = videoOut.url.trim();
-          mediaPromptClean = params.cleanPrompt;
-          mediaRevisedPrompt = params.cleanPrompt;
-          mediaDetectedLanguage = lang;
-          mediaVideoUrl = videoUrl;
-          mediaResultType = "video";
-
-          const cleanedSubj =
-            (params.mediaTitle || "Video")
-              .replace(/[\r\n\[\]]+/g, " ")
-              .trim()
-              .slice(0, 80) || "Video";
-          mediaResultTitle = cleanedSubj;
-          mediaAssistantReply =
-            params.assistantReply || buildLocalizedMediaFallbackReply(lang, "video", "ok");
-          aiResponseText = `${mediaAssistantReply}\n\n![video:${cleanedSubj}](${videoUrl})`;
-
-          chatMediaContextMap.set(trimmedChatId, {
-            lastMediaType: "video",
-            lastMediaPrompt: mediaPromptClean,
-            detectedLanguage: mediaDetectedLanguage,
-            lastMediaUrl: videoUrl,
-            messageId: preGeneratedAiMsgId,
-            updatedAt: Date.now(),
-          });
+          modelUsed = getActiveGeminiVideoModel();
+          mediaVideoJobId = preGeneratedAiMsgId;
 
           if (wantsStream) {
+            ensureSseStreamStarted();
             writeSseEvent({
-              type: "video",
+              type: "media_status",
               mediaType: "video",
-              videoUrl,
-              url: videoUrl,
-              jobId: mediaVideoJobId,
-              mediaTitle: cleanedSubj,
-              mediaPrompt: mediaPromptClean,
-              revisedPrompt: mediaRevisedPrompt,
-              detectedLanguage: mediaDetectedLanguage,
-              assistantReply: mediaAssistantReply,
-              ai_message_id: preGeneratedAiMsgId,
-              message_id: preGeneratedAiMsgId,
-            });
-            writeSseEvent({
-              type: "chunk",
-              text: aiResponseText,
-              videoUrl,
-              jobId: mediaVideoJobId,
-              mediaType: "video",
-              mediaTitle: cleanedSubj,
-              mediaPrompt: mediaPromptClean,
-              revisedPrompt: mediaRevisedPrompt,
-              detectedLanguage: mediaDetectedLanguage,
-              assistantReply: mediaAssistantReply,
-              ai_message_id: preGeneratedAiMsgId,
+              status: "generating",
+              progress: 10,
+              stage: "Memulai perenderan adegan video...",
+              text: "Memulai perenderan adegan video...",
+              aspectRatio: resolvedRatio,
+              prompt: params.cleanPrompt,
             });
           }
-          return true;
-        } catch (mediaErr: any) {
-          const classified = classifyAndLogGeminiMediaError(
-            mediaErr,
-            "video",
-            getActiveGeminiVideoModel()
-          );
-          log.error("STEP3 VIDEO generation failed", classified.debugReason);
-          sendJson(classified.httpStatus, {
-            success: false,
-            code: classified.code,
-            error: classified.userMessage,
-            ...(!IS_PRODUCTION ? { debugReason: classified.debugReason } : {}),
-          });
-          return false;
-        }
-      };
+
+          // Allow up to 3.5 minutes watchdog headroom for Veo polling, extended on each poll tick
+          resetWatchdog(210_000);
+          try {
+            const videoOut = await generateVideoWithGemini(
+              params.cleanPrompt,
+              resolvedRatio,
+              (progressInfo) => {
+                resetWatchdog(STREAM_WATCHDOG_EXTENSION_MS);
+                if (wantsStream && sseStarted && !res.writableEnded && !clientDisconnected) {
+                  try {
+                    res.write(": veo-poll-heartbeat\n\n");
+                    flushSseSocket();
+                  } catch {}
+                  writeSseEvent({
+                    type: "media_status",
+                    mediaType: "video",
+                    status: "generating",
+                    progress: progressInfo.percent,
+                    stage: progressInfo.message,
+                    text: progressInfo.message,
+                    aspectRatio: resolvedRatio,
+                    prompt: params.cleanPrompt,
+                  });
+                }
+              },
+              { signal, durationSeconds: params.durationSeconds }
+            );
+
+            recordDailyMediaCountUsage({
+              tier: userTier,
+              userId: user.id,
+              clientIp,
+              guestSessionId: user.guestSessionId || user.id,
+              mediaType: "video",
+            });
+
+            const videoUrl = videoOut.url.trim();
+            mediaPromptClean = params.cleanPrompt;
+            mediaRevisedPrompt = params.cleanPrompt;
+            mediaDetectedLanguage = lang;
+            mediaVideoUrl = videoUrl;
+            mediaAspectRatio = videoOut.aspectRatio;
+            mediaResultType = "video";
+
+            const cleanedSubj =
+              (params.mediaTitle || "Video")
+                .replace(/[\r\n\[\]]+/g, " ")
+                .trim()
+                .slice(0, 80) || "Video";
+            mediaResultTitle = cleanedSubj;
+            mediaAssistantReply =
+              params.assistantReply || buildLocalizedMediaFallbackReply(lang, "video", "ok");
+            aiResponseText = `${mediaAssistantReply}\n\n![video:${cleanedSubj}](${videoUrl})`;
+
+            chatMediaContextMap.set(trimmedChatId, {
+              lastMediaType: "video",
+              lastMediaPrompt: mediaPromptClean,
+              detectedLanguage: mediaDetectedLanguage,
+              lastMediaUrl: videoUrl,
+              messageId: preGeneratedAiMsgId,
+              updatedAt: Date.now(),
+            });
+
+            const savedOk = await persistAiMessageBeforeMediaEmit(aiResponseText);
+            if (!savedOk) return false;
+
+            if (wantsStream) {
+              writeSseEvent({
+                type: "media",
+                mediaType: "video",
+                url: videoUrl,
+                videoUrl,
+                jobId: mediaVideoJobId,
+                prompt: mediaPromptClean,
+                aspectRatio: videoOut.aspectRatio,
+                mediaTitle: cleanedSubj,
+                mediaPrompt: mediaPromptClean,
+                revisedPrompt: mediaRevisedPrompt,
+                detectedLanguage: mediaDetectedLanguage,
+                assistantReply: mediaAssistantReply,
+                ai_message_id: finalAiMessageId,
+                message_id: finalAiMessageId,
+              });
+              writeSseEvent({
+                type: "chunk",
+                text: aiResponseText,
+                videoUrl,
+                aspectRatio: videoOut.aspectRatio,
+                jobId: mediaVideoJobId,
+                mediaType: "video",
+                mediaTitle: cleanedSubj,
+                mediaPrompt: mediaPromptClean,
+                revisedPrompt: mediaRevisedPrompt,
+                detectedLanguage: mediaDetectedLanguage,
+                assistantReply: mediaAssistantReply,
+                ai_message_id: finalAiMessageId,
+              });
+            }
+            return true;
+          } catch (mediaErr: any) {
+            const classified = classifyAndLogGeminiMediaError(
+              mediaErr,
+              "video",
+              getActiveGeminiVideoModel()
+            );
+            log.error("STEP3 VIDEO generation failed", classified.debugReason);
+            sendJson(classified.httpStatus, {
+              success: false,
+              code: classified.code,
+              error: classified.userMessage,
+              ...(!IS_PRODUCTION ? { debugReason: classified.debugReason } : {}),
+            });
+            return false;
+          }
+        };
 
       if (isImageRequest && routedMediaDecision && userContent) {
         const ok = await executeChatImageGeneration({
@@ -6653,8 +7026,16 @@ app.post(
               typeof toolArgs.prompt === "string" && toolArgs.prompt.trim()
                 ? toolArgs.prompt.trim()
                 : userContent;
+            const rawAspectArg = toolArgs.aspect_ratio ?? toolArgs.aspectRatio;
             const toolAspectRatio =
-              typeof toolArgs.aspectRatio === "string" ? toolArgs.aspectRatio.trim() : undefined;
+              typeof rawAspectArg === "string" && rawAspectArg.trim()
+                ? rawAspectArg.trim()
+                : undefined;
+            const rawDurationArg = toolArgs.duration_seconds ?? toolArgs.durationSeconds;
+            const toolDurationSeconds =
+              typeof rawDurationArg === "number" && Number.isFinite(rawDurationArg)
+                ? rawDurationArg
+                : undefined;
             const toolTitle =
               typeof toolArgs.mediaTitle === "string" ? toolArgs.mediaTitle.trim() : undefined;
             const toolReply =
@@ -6662,18 +7043,23 @@ app.post(
                 ? toolArgs.assistantReply.trim()
                 : result.text.trim() || undefined;
 
-            if (!isGuestMode && user.authenticated && preflightQuota) {
+            const willRunMedia =
+              result.mediaToolCall.name === "generate_image" ||
+              (result.mediaToolCall.name === "generate_video" &&
+                canExecuteVideoGeneration(userTier));
+
+            if (willRunMedia && userTier === "user" && !isGuestMode && user.authenticated && preflightQuota) {
               activeQuotaModelKey = "media";
               const fnQuotaCheck = checkTokenQuotaPreFlight(preflightQuota, {
                 modelKey: "media",
                 requiredTokens: MEDIA_TOKEN_COST,
               });
               if (!fnQuotaCheck.allowed) {
-                return sendJson(429, {
-                  success: false,
-                  code: "QUOTA_EXCEEDED",
-                  error: "Kuota token harian Anda telah habis.",
+                sendQuotaExceededError({
+                  requiresAuth: false,
+                  message: USER_TOKEN_QUOTA_EXCEEDED_MESSAGE,
                 });
+                return;
               }
             }
 
@@ -6690,6 +7076,7 @@ app.post(
               const ok = await executeChatVideoGeneration({
                 cleanPrompt: toolPrompt,
                 aspectRatio: toolAspectRatio,
+                durationSeconds: toolDurationSeconds,
                 mediaTitle: toolTitle,
                 detectedLang: language === "auto" ? "id" : language,
                 assistantReply: toolReply,
@@ -6715,8 +7102,8 @@ app.post(
             (aiError instanceof AiGenerationError ? aiError.partialText : "") || streamedTextSoFar
           ).trim();
 
-          // Fair fallback token accounting when stream is aborted/interrupted after emitting partial text
-          if (user.authenticated && !isGuestMode && partial.length > 0) {
+          // Fair fallback token accounting when stream is aborted/interrupted after emitting partial text (never deduct Super Admin)
+          if (userTier === "user" && user.authenticated && !isGuestMode && partial.length > 0) {
             const partialInputChars =
               dynamicSystemInstruction.length +
               userContent.length +
@@ -6728,12 +7115,26 @@ app.post(
               source: "estimated",
               preflight: preflightQuota,
             });
+          } else if (userTier === "guest" && partial.length > 0) {
+            const partialInputChars =
+              dynamicSystemInstruction.length +
+              userContent.length +
+              effectiveHistoryRows.reduce((acc, r) => acc + (r.content ? r.content.length : 0), 0);
+            const pEst = Math.max(1, estimateTokenCountFromChars(partialInputChars));
+            const cEst = Math.max(1, estimateTokenCountFromChars(partial.length));
+            recordGuestTokenUsage({
+              clientIp,
+              guestSessionId: user.guestSessionId || user.id,
+              promptTokens: pEst,
+              completionTokens: cEst,
+              totalTokens: pEst + cEst,
+            });
           }
 
           // #6 & #8: Keep user + AI messages consistent on stream failure or user stop:
           // - If partial text was generated OR client explicitly stopped generation, save the AI message
           //   with `preGeneratedAiMsgId` and `_[Respons dihentikan]_` so immediate UI and reload match 100%.
-          if ((partial.length > 0 || clientDisconnected) && !isGuestMode) {
+          if ((partial.length > 0 || clientDisconnected) && !isGuestMode && !aiMessagePersistedEarly) {
             let savedPartial: string;
             if (clientDisconnected) {
               savedPartial =
@@ -6781,8 +7182,7 @@ app.post(
       }
 
       // Step 4: Insert generated AI response into Supabase 'messages' table using `preGeneratedAiMsgId` (#4)
-      let finalAiMessageId: string = preGeneratedAiMsgId;
-      if (!isGuestMode) {
+      if (!isGuestMode && !aiMessagePersistedEarly) {
         log.info("STEP4 insert AI message");
         const tStep4Start = Date.now();
         const { id: insertedMessageId, error: aiInsertError } = await insertAiMessageRow(
@@ -6875,11 +7275,12 @@ app.post(
         })}`
       );
 
-      // Step 4b: Record real (or fallback-estimated) token usage for authenticated users
-      if (user.authenticated && !isGuestMode) {
-        const usedDirectMedia = Boolean(
-          mediaResultType && (mediaImageUrl || mediaVideoUrl || mediaVideoJobId)
-        );
+      // Step 4b: Record real (or fallback-estimated) token usage for User & Guest (NEVER deduct Super Admin)
+      const usedDirectMedia = Boolean(
+        mediaResultType && (mediaImageUrl || mediaVideoUrl || mediaVideoJobId)
+      );
+      let guestRemainingAfter: number | undefined;
+      if (userTier === "user" && user.authenticated && !isGuestMode) {
         if (usedDirectMedia) {
           const mediaPromptEst = Math.min(
             MEDIA_TOKEN_COST,
@@ -6901,14 +7302,17 @@ app.post(
             modelKey: activeQuotaModelKey,
             promptTokens: aiMeasuredTokenUsage.promptTokens,
             completionTokens: aiMeasuredTokenUsage.completionTokens,
+            fixedTotalTokens: aiMeasuredTokenUsage.totalTokens,
             source: "gemini",
             preflight: preflightQuota,
           });
         } else {
+          const pEst = Math.max(1, estimateTokenCountFromChars(estimatedInputChars));
+          const cEst = Math.max(1, estimateTokenCountFromChars(aiResponseText.length));
           tokenQuotaSummary = recordTokenUsage(user.id, {
             modelKey: activeQuotaModelKey,
-            promptTokens: Math.max(1, estimateTokenCountFromChars(estimatedInputChars)),
-            completionTokens: Math.max(1, estimateTokenCountFromChars(aiResponseText.length)),
+            promptTokens: pEst,
+            completionTokens: cEst,
             source: "estimated",
             preflight: preflightQuota,
           });
@@ -6916,12 +7320,48 @@ app.post(
         if (!sseStarted && !res.headersSent) {
           res.setHeader("X-Axioma-Remaining-Tokens", String(tokenQuotaSummary.remainingTokens));
         }
+      } else if (userTier === "guest") {
+        if (usedDirectMedia) {
+          const pEst = Math.min(MEDIA_TOKEN_COST, estimateTokenCountFromChars(userContent.length));
+          const gSummary = recordGuestTokenUsage({
+            clientIp,
+            guestSessionId: user.guestSessionId || user.id,
+            promptTokens: pEst,
+            completionTokens: Math.max(0, MEDIA_TOKEN_COST - pEst),
+            totalTokens: MEDIA_TOKEN_COST,
+          });
+          guestRemainingAfter = gSummary.remaining;
+        } else if (aiMeasuredTokenUsage && aiMeasuredTokenUsage.totalTokens > 0) {
+          const gSummary = recordGuestTokenUsage({
+            clientIp,
+            guestSessionId: user.guestSessionId || user.id,
+            promptTokens: aiMeasuredTokenUsage.promptTokens,
+            completionTokens: aiMeasuredTokenUsage.completionTokens,
+            totalTokens: aiMeasuredTokenUsage.totalTokens,
+          });
+          guestRemainingAfter = gSummary.remaining;
+        } else {
+          const pEst = Math.max(1, estimateTokenCountFromChars(estimatedInputChars));
+          const cEst = Math.max(1, estimateTokenCountFromChars(aiResponseText.length));
+          const gSummary = recordGuestTokenUsage({
+            clientIp,
+            guestSessionId: user.guestSessionId || user.id,
+            promptTokens: pEst,
+            completionTokens: cEst,
+            totalTokens: pEst + cEst,
+          });
+          guestRemainingAfter = gSummary.remaining;
+        }
+        if (!sseStarted && !res.headersSent && guestRemainingAfter !== undefined) {
+          res.setHeader("X-Axioma-Remaining-Tokens", String(guestRemainingAfter));
+        }
       }
 
       // Step 5: Finish response (modelUsed is logged on backend only, never sent to frontend)
       const mediaMetaFields = {
         ...(mediaImageUrl ? { imageUrl: mediaImageUrl } : {}),
         ...(mediaVideoUrl ? { videoUrl: mediaVideoUrl } : {}),
+        ...(mediaAspectRatio ? { aspectRatio: mediaAspectRatio } : {}),
         ...(mediaVideoJobId ? { jobId: mediaVideoJobId } : {}),
         ...(mediaResultType ? { mediaType: mediaResultType } : {}),
         ...(mediaResultTitle ? { mediaTitle: mediaResultTitle } : {}),
@@ -6929,6 +7369,10 @@ app.post(
         ...(mediaRevisedPrompt ? { revisedPrompt: mediaRevisedPrompt } : {}),
         ...(mediaDetectedLanguage ? { detectedLanguage: mediaDetectedLanguage } : {}),
         ...(mediaAssistantReply ? { assistantReply: mediaAssistantReply } : {}),
+        tier: userTier,
+        isAdmin: userTier === "super_admin",
+        isUnlimited: userTier === "super_admin",
+        ...(guestRemainingAfter !== undefined ? { remainingTokens: guestRemainingAfter } : {}),
         ...(tokenQuotaSummary
           ? {
               unit: tokenQuotaSummary.unit,

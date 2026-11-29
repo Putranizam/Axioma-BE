@@ -6,6 +6,14 @@
 export type QuotaModelKey = "omni" | "pro" | "architect" | "media";
 export type QuotaPlanId = "free" | "pro";
 export type CheckoutPlanId = "pro" | "topup";
+export type AccountTier = "super_admin" | "user" | "guest";
+
+export interface TierResolvableUser {
+  id?: string;
+  authenticated?: boolean;
+  email?: string;
+  appMetadata?: Record<string, unknown>;
+}
 
 function parsePositiveEnvInt(envKey: string, fallback: number): number {
   const raw = process.env[envKey];
@@ -15,15 +23,100 @@ function parsePositiveEnvInt(envKey: string, fallback: number): number {
   return parsed;
 }
 
+function parseNonNegativeEnvInt(envKey: string, fallback: number): number {
+  const raw = process.env[envKey];
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return parsed;
+}
+
 function formatTokensId(amount: number): string {
   return Math.max(0, Math.round(amount)).toLocaleString("id-ID");
 }
 
-/** Daily token allowance for Free users (override via `process.env.DAILY_FREE_TOKENS`). */
-export const DAILY_FREE_TOKENS = parsePositiveEnvInt("DAILY_FREE_TOKENS", 50_000);
+export const USER_TOKEN_QUOTA_EXCEEDED_MESSAGE =
+  "Batas token harian tercapai. Kuota akan otomatis di-reset besok.";
+
+export const GUEST_QUOTA_EXCEEDED_MESSAGE =
+  "Kuota Mode Tamu telah habis. Hubungkan akun untuk mendapatkan token harian yang jauh lebih besar.";
+
+/** Dynamic 3-tier daily limit readers (always reflect current `process.env`). */
+export function getUserDailyTokenLimit(): number {
+  return parsePositiveEnvInt(
+    "USER_DAILY_TOKENS",
+    parsePositiveEnvInt("DAILY_FREE_TOKENS", 500_000)
+  );
+}
+
+export function getUserImageDailyLimit(): number {
+  return parseNonNegativeEnvInt("USER_IMAGE_DAILY_LIMIT", 100);
+}
+
+export function getUserVideoDailyLimit(): number {
+  return parseNonNegativeEnvInt("USER_VIDEO_DAILY_LIMIT", 10);
+}
+
+export function getGuestDailyTokenLimit(): number {
+  return parsePositiveEnvInt("GUEST_DAILY_TOKENS", 10_000);
+}
+
+export function getGuestImageDailyLimitConfig(): number {
+  return parseNonNegativeEnvInt("GUEST_IMAGE_DAILY_LIMIT", 5);
+}
+
+export function getGuestVideoDailyLimit(): number {
+  return parseNonNegativeEnvInt("GUEST_VIDEO_DAILY_LIMIT", 0);
+}
+
+/**
+ * Parses `SUPER_ADMIN_EMAILS` and `ADMIN_EMAILS` from `process.env` (comma-separated, lowercase).
+ */
+export function getSuperAdminEmailSet(): Set<string> {
+  const combined = `${process.env.SUPER_ADMIN_EMAILS || ""},${process.env.ADMIN_EMAILS || ""}`;
+  const set = new Set<string>();
+  for (const part of combined.split(",")) {
+    const clean = part.trim().toLowerCase();
+    if (clean && clean.includes("@")) {
+      set.add(clean);
+    }
+  }
+  return set;
+}
+
+/**
+ * Resolves the server-verified 3-tier role (`"super_admin" | "user" | "guest"`).
+ * NEVER trusts client-supplied flags; strictly evaluates Supabase Auth JWT `authenticated`, `email`, and `app_metadata.role`.
+ */
+export function getUserTier(user?: TierResolvableUser | null): AccountTier {
+  if (!user || user.authenticated !== true) {
+    return "guest";
+  }
+
+  const emailLower = typeof user.email === "string" ? user.email.trim().toLowerCase() : "";
+  if (emailLower && getSuperAdminEmailSet().has(emailLower)) {
+    return "super_admin";
+  }
+
+  const appRole =
+    user.appMetadata && typeof user.appMetadata.role === "string"
+      ? user.appMetadata.role.trim().toLowerCase()
+      : "";
+  if (appRole === "super_admin" || appRole === "admin") {
+    return "super_admin";
+  }
+
+  return "user";
+}
+
+/** Daily token allowance for logged-in Free users (override via `USER_DAILY_TOKENS` or `DAILY_FREE_TOKENS`). */
+export const DAILY_FREE_TOKENS = getUserDailyTokenLimit();
 
 /** Daily token allowance for Pro users (override via `process.env.DAILY_PRO_TOKENS`). */
-export const DAILY_PRO_TOKENS = parsePositiveEnvInt("DAILY_PRO_TOKENS", 500_000);
+export const DAILY_PRO_TOKENS = parsePositiveEnvInt(
+  "DAILY_PRO_TOKENS",
+  Math.max(500_000, DAILY_FREE_TOKENS)
+);
 
 /** Minimum remaining tokens required to initiate a new text chat request. */
 export const MIN_TOKENS_TO_START = parsePositiveEnvInt("MIN_TOKENS_TO_START", 250);
@@ -40,7 +133,9 @@ export const MODEL_TOKEN_MULTIPLIER: Readonly<Record<QuotaModelKey, number>> = {
 } as const;
 
 export function getDailyTokenLimitForPlan(plan: QuotaPlanId): number {
-  return plan === "pro" ? DAILY_PRO_TOKENS : DAILY_FREE_TOKENS;
+  const userBase = getUserDailyTokenLimit();
+  const proLimit = parsePositiveEnvInt("DAILY_PRO_TOKENS", Math.max(500_000, userBase));
+  return plan === "pro" ? Math.max(userBase, proLimit) : userBase;
 }
 
 export interface TopupTokenPack {

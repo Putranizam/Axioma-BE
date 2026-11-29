@@ -2,6 +2,8 @@ import fs from "fs";
 import path from "path";
 import { SupabaseClient } from "@supabase/supabase-js";
 import {
+  AccountTier,
+  GUEST_QUOTA_EXCEEDED_MESSAGE,
   MEDIA_TOKEN_COST,
   MIN_TOKENS_TO_START,
   MODEL_TOKEN_MULTIPLIER,
@@ -9,7 +11,16 @@ import {
   TOPUP_TOKEN_PACKS,
   QuotaModelKey,
   QuotaPlanId,
+  TierResolvableUser,
+  USER_TOKEN_QUOTA_EXCEEDED_MESSAGE,
   getDailyTokenLimitForPlan,
+  getGuestDailyTokenLimit,
+  getGuestImageDailyLimitConfig,
+  getGuestVideoDailyLimit,
+  getUserDailyTokenLimit,
+  getUserImageDailyLimit,
+  getUserVideoDailyLimit,
+  getUserTier,
 } from "../config/quotaConfig";
 
 const WIB_OFFSET_MS = 7 * 60 * 60 * 1000; // UTC+7 (Waktu Indonesia Barat)
@@ -76,6 +87,14 @@ export type TokenPreFlightResult =
       resetAt: string;
     };
 
+export {
+  type AccountTier,
+  type TierResolvableUser,
+  GUEST_QUOTA_EXCEEDED_MESSAGE,
+  USER_TOKEN_QUOTA_EXCEEDED_MESSAGE,
+  getUserTier,
+};
+
 interface DailyTokenUsageRecord {
   userId: string;
   dateWib: string;
@@ -86,12 +105,21 @@ interface DailyTokenUsageRecord {
   updatedAt: string;
 }
 
+interface DailyMediaUsageRecord {
+  subjectId: string;
+  dateWib: string;
+  imagesUsed: number;
+  videosUsed: number;
+  updatedAt: string;
+}
+
 interface PersistedTokenQuotaFile {
   version: 2;
   plans: Record<string, QuotaPlanId>;
   proExpiresAt?: Record<string, string>;
   bonusTokens: Record<string, number>;
   dailyTokenUsage: Record<string, DailyTokenUsageRecord>;
+  dailyMediaUsage?: Record<string, DailyMediaUsageRecord>;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), ".data");
@@ -102,6 +130,7 @@ const LOCAL_PERSIST_DEBOUNCE_MS = 2_000;
 
 // Fast in-memory cache keyed by `${userId}:${YYYY-MM-DD_WIB}`
 const dailyTokenUsageMap = new Map<string, DailyTokenUsageRecord>();
+const dailyMediaUsageMap = new Map<string, DailyMediaUsageRecord>();
 const userPlanMap = new Map<string, QuotaPlanId>();
 const userProExpiresAtMap = new Map<string, string>();
 const userBonusTokensMap = new Map<string, number>();
@@ -130,8 +159,14 @@ function cleanupQuotaMaps(now: Date = new Date()): void {
       dailyTokenUsageMap.delete(key);
     }
   }
+  for (const [key, rec] of dailyMediaUsageMap.entries()) {
+    if (rec.dateWib !== todayWib) {
+      dailyMediaUsageMap.delete(key);
+    }
+  }
   for (const map of [
     dailyTokenUsageMap,
+    dailyMediaUsageMap,
     userPlanMap,
     userProExpiresAtMap,
     userBonusTokensMap,
@@ -341,13 +376,19 @@ function hydrateLocalStoreOnce(): void {
           typeof rec.dateWib === "string" &&
           rec.dateWib === todayWib
         ) {
+          const isGuestSubject = rec.userId.startsWith("guest:");
           const plan = userPlanMap.get(rec.userId) || "free";
+          const expectedLimit = isGuestSubject
+            ? getGuestDailyTokenLimit()
+            : getDailyTokenLimitForPlan(plan);
           const limit =
             typeof rec.dailyTokenLimit === "number" &&
             Number.isFinite(rec.dailyTokenLimit) &&
             rec.dailyTokenLimit > 0
-              ? Math.floor(rec.dailyTokenLimit)
-              : getDailyTokenLimitForPlan(plan);
+              ? isGuestSubject
+                ? expectedLimit
+                : Math.max(Math.floor(rec.dailyTokenLimit), expectedLimit)
+              : expectedLimit;
           const promptUsed =
             typeof rec.promptTokensUsed === "number" && Number.isFinite(rec.promptTokensUsed)
               ? Math.max(0, Math.floor(rec.promptTokensUsed))
@@ -369,6 +410,31 @@ function hydrateLocalStoreOnce(): void {
             tokensUsed: totalUsed,
             promptTokensUsed: promptUsed,
             completionTokensUsed: completionUsed,
+            updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : new Date().toISOString(),
+          });
+        }
+      }
+    }
+
+    if (parsed.dailyMediaUsage && typeof parsed.dailyMediaUsage === "object") {
+      for (const [key, rec] of Object.entries(parsed.dailyMediaUsage)) {
+        if (
+          rec &&
+          typeof rec.subjectId === "string" &&
+          typeof rec.dateWib === "string" &&
+          rec.dateWib === todayWib
+        ) {
+          setBoundedMap(dailyMediaUsageMap, key, {
+            subjectId: rec.subjectId,
+            dateWib: rec.dateWib,
+            imagesUsed:
+              typeof rec.imagesUsed === "number" && Number.isFinite(rec.imagesUsed)
+                ? Math.max(0, Math.floor(rec.imagesUsed))
+                : 0,
+            videosUsed:
+              typeof rec.videosUsed === "number" && Number.isFinite(rec.videosUsed)
+                ? Math.max(0, Math.floor(rec.videosUsed))
+                : 0,
             updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : new Date().toISOString(),
           });
         }
@@ -396,6 +462,12 @@ async function flushLocalStoreAsync(): Promise<void> {
         prunedDailyUsage[key] = rec;
       }
     }
+    const prunedDailyMedia: Record<string, DailyMediaUsageRecord> = {};
+    for (const [key, rec] of dailyMediaUsageMap.entries()) {
+      if (rec.dateWib === todayWib) {
+        prunedDailyMedia[key] = rec;
+      }
+    }
 
     const payload: PersistedTokenQuotaFile = {
       version: 2,
@@ -403,6 +475,7 @@ async function flushLocalStoreAsync(): Promise<void> {
       proExpiresAt: Object.fromEntries(userProExpiresAtMap.entries()),
       bonusTokens: Object.fromEntries(userBonusTokensMap.entries()),
       dailyTokenUsage: prunedDailyUsage,
+      dailyMediaUsage: prunedDailyMedia,
     };
 
     await fs.promises.mkdir(DATA_DIR, { recursive: true });
@@ -1097,4 +1170,491 @@ export async function addPermanentBonusTokens(
     },
     now
   );
+}
+
+// ============================================================================
+// 3-Tier Daily Token & Media Quota System (Super Admin, User, Guest)
+// ============================================================================
+
+export interface TierBucketSnapshot {
+  used: number;
+  limit: number | null;
+  remaining: number | null;
+}
+
+export interface AccountTierStatus {
+  tier: AccountTier;
+  isAdmin: boolean;
+  isUnlimited: boolean;
+  tokens: TierBucketSnapshot;
+  images: TierBucketSnapshot;
+  videos: TierBucketSnapshot;
+  resetAt: string;
+}
+
+/**
+ * Builds a deterministic 24h guest quota subject key combining normalized client IP
+ * (`x-forwarded-for` / `req.ip`) and sanitized guest/session ID.
+ */
+export function buildGuestQuotaSubjectId(clientIp?: string, guestSessionId?: string): string {
+  const cleanIp =
+    (clientIp || "unknown")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9.:_-]/g, "")
+      .slice(0, 64) || "unknown";
+  const cleanSid =
+    (guestSessionId || "anon")
+      .trim()
+      .replace(/[^a-zA-Z0-9._-]/g, "")
+      .slice(0, 80) || "anon";
+  return `guest:${cleanIp}:${cleanSid}`;
+}
+
+export function buildGuestIpBucketId(clientIp?: string): string {
+  const cleanIp =
+    (clientIp || "unknown")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9.:_-]/g, "")
+      .slice(0, 64) || "unknown";
+  return `guest:ip:${cleanIp}`;
+}
+
+function getDailyMediaCounts(
+  subjectId: string,
+  dateWib: string
+): { imagesUsed: number; videosUsed: number } {
+  hydrateLocalStoreOnce();
+  const rec = dailyMediaUsageMap.get(makeUsageKey(subjectId, dateWib));
+  return {
+    imagesUsed: rec ? Math.max(0, rec.imagesUsed) : 0,
+    videosUsed: rec ? Math.max(0, rec.videosUsed) : 0,
+  };
+}
+
+function getGuestEffectiveTokenUsage(
+  clientIp?: string,
+  guestSessionId?: string,
+  dateWib: string = getWibDateKey()
+): { tokensUsed: number; promptTokensUsed: number; completionTokensUsed: number } {
+  hydrateLocalStoreOnce();
+  const subjectId = buildGuestQuotaSubjectId(clientIp, guestSessionId);
+  const ipBucketId = buildGuestIpBucketId(clientIp);
+  const recSession = dailyTokenUsageMap.get(makeUsageKey(subjectId, dateWib));
+  const recIp = dailyTokenUsageMap.get(makeUsageKey(ipBucketId, dateWib));
+
+  return {
+    tokensUsed: Math.max(recSession?.tokensUsed ?? 0, recIp?.tokensUsed ?? 0),
+    promptTokensUsed: Math.max(recSession?.promptTokensUsed ?? 0, recIp?.promptTokensUsed ?? 0),
+    completionTokensUsed: Math.max(
+      recSession?.completionTokensUsed ?? 0,
+      recIp?.completionTokensUsed ?? 0
+    ),
+  };
+}
+
+function getGuestEffectiveMediaUsage(
+  clientIp?: string,
+  guestSessionId?: string,
+  dateWib: string = getWibDateKey()
+): { imagesUsed: number; videosUsed: number } {
+  const subjectCounts = getDailyMediaCounts(
+    buildGuestQuotaSubjectId(clientIp, guestSessionId),
+    dateWib
+  );
+  const ipCounts = getDailyMediaCounts(buildGuestIpBucketId(clientIp), dateWib);
+  return {
+    imagesUsed: Math.max(subjectCounts.imagesUsed, ipCounts.imagesUsed),
+    videosUsed: Math.max(subjectCounts.videosUsed, ipCounts.videosUsed),
+  };
+}
+
+/**
+ * Checks whether a Guest Mode request has remaining daily tokens (`GUEST_DAILY_TOKENS`, default 10,000).
+ */
+export function checkGuestTokenQuotaPreFlight(
+  params: {
+    clientIp?: string;
+    guestSessionId?: string;
+    requiredTokens?: number;
+  },
+  now: Date = new Date()
+): {
+  allowed: boolean;
+  code?: "quota_exceeded";
+  requiresAuth?: boolean;
+  message?: string;
+  used: number;
+  limit: number;
+  remaining: number;
+  resetAt: string;
+} {
+  const dateWib = getWibDateKey(now);
+  const resetAt = getNextWibMidnightIso(now);
+  const limit = getGuestDailyTokenLimit();
+  const { tokensUsed } = getGuestEffectiveTokenUsage(
+    params.clientIp,
+    params.guestSessionId,
+    dateWib
+  );
+  const remaining = Math.max(0, limit - tokensUsed);
+  const minNeeded = Math.max(1, Math.min(params.requiredTokens ?? 50, limit));
+
+  if (remaining <= 0 || tokensUsed >= limit || remaining < Math.min(minNeeded, 50)) {
+    return {
+      allowed: false,
+      code: "quota_exceeded",
+      requiresAuth: true,
+      message: GUEST_QUOTA_EXCEEDED_MESSAGE,
+      used: tokensUsed,
+      limit,
+      remaining,
+      resetAt,
+    };
+  }
+
+  return {
+    allowed: true,
+    used: tokensUsed,
+    limit,
+    remaining,
+    resetAt,
+  };
+}
+
+/**
+ * Records measured (or fallback-estimated) token consumption for Guest Mode.
+ * Updates both session+IP bucket and IP bucket so clearing session IDs cannot trivially reset guest quota.
+ */
+export function recordGuestTokenUsage(
+  params: {
+    clientIp?: string;
+    guestSessionId?: string;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens?: number;
+  },
+  now: Date = new Date()
+): { used: number; limit: number; remaining: number; resetAt: string } {
+  hydrateLocalStoreOnce();
+  const dateWib = getWibDateKey(now);
+  const resetAt = getNextWibMidnightIso(now);
+  const limit = getGuestDailyTokenLimit();
+
+  const safePrompt = Math.max(0, Math.round(params.promptTokens));
+  const safeCompletion = Math.max(0, Math.round(params.completionTokens));
+  const deltaTotal =
+    typeof params.totalTokens === "number" && Number.isFinite(params.totalTokens) && params.totalTokens > 0
+      ? Math.round(params.totalTokens)
+      : safePrompt + safeCompletion;
+
+  const subjectIds = [
+    buildGuestQuotaSubjectId(params.clientIp, params.guestSessionId),
+    buildGuestIpBucketId(params.clientIp),
+  ];
+
+  let latestUsed = 0;
+  for (const sid of subjectIds) {
+    const key = makeUsageKey(sid, dateWib);
+    const prev = dailyTokenUsageMap.get(key);
+    const nextUsed = (prev?.tokensUsed ?? 0) + deltaTotal;
+    const nextPrompt = (prev?.promptTokensUsed ?? 0) + safePrompt;
+    const nextCompletion = (prev?.completionTokensUsed ?? 0) + safeCompletion;
+    latestUsed = Math.max(latestUsed, nextUsed);
+    setBoundedMap(dailyTokenUsageMap, key, {
+      userId: sid,
+      dateWib,
+      dailyTokenLimit: limit,
+      tokensUsed: nextUsed,
+      promptTokensUsed: nextPrompt,
+      completionTokensUsed: nextCompletion,
+      updatedAt: now.toISOString(),
+    });
+  }
+
+  persistLocalStoreSafe();
+  return {
+    used: latestUsed,
+    limit,
+    remaining: Math.max(0, limit - latestUsed),
+    resetAt,
+  };
+}
+
+/**
+ * Validates per-day image/video item limits across all 3 tiers:
+ * - `super_admin`: 100% unlimited (`allowed: true`)
+ * - `user`: `USER_IMAGE_DAILY_LIMIT` (100) / `USER_VIDEO_DAILY_LIMIT` (10)
+ * - `guest`: `GUEST_IMAGE_DAILY_LIMIT` (5) / `GUEST_VIDEO_DAILY_LIMIT` (0)
+ */
+export function checkDailyMediaCountQuota(
+  params: {
+    tier: AccountTier;
+    userId?: string;
+    clientIp?: string;
+    guestSessionId?: string;
+    mediaType: "image" | "video";
+  },
+  now: Date = new Date()
+): {
+  allowed: boolean;
+  code?: "quota_exceeded";
+  requiresAuth?: boolean;
+  message?: string;
+  used: number;
+  limit: number | null;
+  remaining: number | null;
+  resetAt: string;
+} {
+  const dateWib = getWibDateKey(now);
+  const resetAt = getNextWibMidnightIso(now);
+
+  if (params.tier === "super_admin") {
+    return {
+      allowed: true,
+      used: 0,
+      limit: null,
+      remaining: null,
+      resetAt,
+    };
+  }
+
+  if (params.tier === "guest") {
+    const limit =
+      params.mediaType === "image"
+        ? getGuestImageDailyLimitConfig()
+        : getGuestVideoDailyLimit();
+    const counts = getGuestEffectiveMediaUsage(
+      params.clientIp,
+      params.guestSessionId || params.userId,
+      dateWib
+    );
+    const used = params.mediaType === "image" ? counts.imagesUsed : counts.videosUsed;
+    const remaining = Math.max(0, limit - used);
+    if (limit <= 0 || used >= limit) {
+      return {
+        allowed: false,
+        code: "quota_exceeded",
+        requiresAuth: true,
+        message: GUEST_QUOTA_EXCEEDED_MESSAGE,
+        used,
+        limit,
+        remaining: 0,
+        resetAt,
+      };
+    }
+    return {
+      allowed: true,
+      used,
+      limit,
+      remaining,
+      resetAt,
+    };
+  }
+
+  // Logged-in User ("user")
+  const cleanUserId = (params.userId || "").trim() || "anonymous";
+  const limit =
+    params.mediaType === "image" ? getUserImageDailyLimit() : getUserVideoDailyLimit();
+  const counts = getDailyMediaCounts(cleanUserId, dateWib);
+  const used = params.mediaType === "image" ? counts.imagesUsed : counts.videosUsed;
+  const remaining = Math.max(0, limit - used);
+
+  if (limit <= 0 || used >= limit) {
+    const labelId = params.mediaType === "image" ? "gambar" : "video";
+    return {
+      allowed: false,
+      code: "quota_exceeded",
+      requiresAuth: false,
+      message: `Batas pembuatan ${labelId} harian (${limit} ${labelId}/hari) telah tercapai. Kuota akan otomatis di-reset besok.`,
+      used,
+      limit,
+      remaining: 0,
+      resetAt,
+    };
+  }
+
+  return {
+    allowed: true,
+    used,
+    limit,
+    remaining,
+    resetAt,
+  };
+}
+
+/**
+ * Increments today's WIB image/video generation count for `user` or `guest`.
+ * Never increments or blocks `super_admin`.
+ */
+export function recordDailyMediaCountUsage(
+  params: {
+    tier: AccountTier;
+    userId?: string;
+    clientIp?: string;
+    guestSessionId?: string;
+    mediaType: "image" | "video";
+  },
+  now: Date = new Date()
+): void {
+  if (params.tier === "super_admin") {
+    return;
+  }
+  hydrateLocalStoreOnce();
+  const dateWib = getWibDateKey(now);
+
+  const subjectIds =
+    params.tier === "guest"
+      ? [
+          buildGuestQuotaSubjectId(
+            params.clientIp,
+            params.guestSessionId || params.userId
+          ),
+          buildGuestIpBucketId(params.clientIp),
+        ]
+      : [(params.userId || "").trim() || "anonymous"];
+
+  for (const sid of subjectIds) {
+    const key = makeUsageKey(sid, dateWib);
+    const prev = dailyMediaUsageMap.get(key);
+    setBoundedMap(dailyMediaUsageMap, key, {
+      subjectId: sid,
+      dateWib,
+      imagesUsed: (prev?.imagesUsed ?? 0) + (params.mediaType === "image" ? 1 : 0),
+      videosUsed: (prev?.videosUsed ?? 0) + (params.mediaType === "video" ? 1 : 0),
+      updatedAt: now.toISOString(),
+    });
+  }
+
+  persistLocalStoreSafe();
+}
+
+/**
+ * Returns the complete 3-tier status snapshot (`GET /api/me` and `GET /api/quota`)
+ * along with backward-compatible `UserQuotaSnapshot` fields.
+ */
+export async function getAccountTierStatus(
+  params: {
+    user?: TierResolvableUser | null;
+    clientIp?: string;
+    guestSessionId?: string;
+  },
+  now: Date = new Date()
+): Promise<AccountTierStatus & { quotaSnapshot: UserQuotaSnapshot }> {
+  const tier = getUserTier(params.user);
+  const dateWib = getWibDateKey(now);
+  const resetAt = getNextWibMidnightIso(now);
+
+  if (tier === "super_admin") {
+    const nominalProLimit = getDailyTokenLimitForPlan("pro");
+    const quotaSnapshot: UserQuotaSnapshot = {
+      plan: "pro",
+      unit: "token",
+      dailyLimit: nominalProLimit,
+      usedTokens: 0,
+      remainingTokens: nominalProLimit,
+      bonusTokens: 0,
+      usagePercent: 0,
+      promptTokensUsed: 0,
+      completionTokensUsed: 0,
+      resetAt,
+      minTokensToStart: MIN_TOKENS_TO_START,
+      mediaTokenCost: MEDIA_TOKEN_COST,
+      weights: MODEL_TOKEN_MULTIPLIER,
+      tiers: PLAN_TIERS,
+      topupPacks: TOPUP_TOKEN_PACKS,
+    };
+    return {
+      tier: "super_admin",
+      isAdmin: true,
+      isUnlimited: true,
+      tokens: { used: 0, limit: null, remaining: null },
+      images: { used: 0, limit: null, remaining: null },
+      videos: { used: 0, limit: null, remaining: null },
+      resetAt,
+      quotaSnapshot,
+    };
+  }
+
+  if (tier === "user" && params.user?.id) {
+    const quotaSnapshot = await getUserQuota(params.user.id, now);
+    const mediaCounts = getDailyMediaCounts(params.user.id, dateWib);
+    const imgLimit = getUserImageDailyLimit();
+    const vidLimit = getUserVideoDailyLimit();
+    const totalTokenLimit = quotaSnapshot.dailyLimit + quotaSnapshot.bonusTokens;
+
+    return {
+      tier: "user",
+      isAdmin: false,
+      isUnlimited: false,
+      tokens: {
+        used: quotaSnapshot.usedTokens,
+        limit: totalTokenLimit,
+        remaining: quotaSnapshot.remainingTokens,
+      },
+      images: {
+        used: mediaCounts.imagesUsed,
+        limit: imgLimit,
+        remaining: Math.max(0, imgLimit - mediaCounts.imagesUsed),
+      },
+      videos: {
+        used: mediaCounts.videosUsed,
+        limit: vidLimit,
+        remaining: Math.max(0, vidLimit - mediaCounts.videosUsed),
+      },
+      resetAt: quotaSnapshot.resetAt,
+      quotaSnapshot,
+    };
+  }
+
+  // Guest Mode ("guest")
+  const guestSession = params.guestSessionId || params.user?.id || "anon";
+  const guestTokenLimit = getGuestDailyTokenLimit();
+  const guestTokens = getGuestEffectiveTokenUsage(params.clientIp, guestSession, dateWib);
+  const guestMedia = getGuestEffectiveMediaUsage(params.clientIp, guestSession, dateWib);
+  const guestImgLimit = getGuestImageDailyLimitConfig();
+  const guestVidLimit = getGuestVideoDailyLimit();
+  const guestRemaining = Math.max(0, guestTokenLimit - guestTokens.tokensUsed);
+
+  const guestQuotaSnapshot: UserQuotaSnapshot = {
+    plan: "free",
+    unit: "token",
+    dailyLimit: guestTokenLimit,
+    usedTokens: guestTokens.tokensUsed,
+    remainingTokens: guestRemaining,
+    bonusTokens: 0,
+    usagePercent: computeUsagePercent(guestTokens.tokensUsed, guestTokenLimit),
+    promptTokensUsed: guestTokens.promptTokensUsed,
+    completionTokensUsed: guestTokens.completionTokensUsed,
+    resetAt,
+    minTokensToStart: 50,
+    mediaTokenCost: MEDIA_TOKEN_COST,
+    weights: MODEL_TOKEN_MULTIPLIER,
+    tiers: PLAN_TIERS,
+    topupPacks: TOPUP_TOKEN_PACKS,
+  };
+
+  return {
+    tier: "guest",
+    isAdmin: false,
+    isUnlimited: false,
+    tokens: {
+      used: guestTokens.tokensUsed,
+      limit: guestTokenLimit,
+      remaining: guestRemaining,
+    },
+    images: {
+      used: guestMedia.imagesUsed,
+      limit: guestImgLimit,
+      remaining: Math.max(0, guestImgLimit - guestMedia.imagesUsed),
+    },
+    videos: {
+      used: guestMedia.videosUsed,
+      limit: guestVidLimit,
+      remaining: Math.max(0, guestVidLimit - guestMedia.videosUsed),
+    },
+    resetAt,
+    quotaSnapshot: guestQuotaSnapshot,
+  };
 }

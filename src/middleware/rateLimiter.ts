@@ -145,6 +145,11 @@ const FRIENDLY_RATE_LIMIT_MESSAGE =
  */
 export function axiomaRateLimiter(tier: AxiomaRateLimitTier = "chat"): RequestHandler {
   return (req: Request, res: Response, next: NextFunction) => {
+    // 100% bypass for server-verified Super Admin sessions
+    if ((req as any).axiomaIsSuperAdmin === true) {
+      return next();
+    }
+
     if (
       process.env.NODE_ENV === "development" &&
       process.env.ENABLE_DEV_RATE_LIMIT !== "true"
