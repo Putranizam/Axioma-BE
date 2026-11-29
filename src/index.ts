@@ -55,6 +55,7 @@ import {
   generateImageWithGemini,
   generateVideoWithGemini,
   generateActiveVideo,
+  extractRequestedDuration,
   generateMediaImage,
   generateMediaVideo,
   fetchServerSideGeneratedImageBuffer,
@@ -560,7 +561,7 @@ MANDATORY RULES:
 4. STRICT PROMPT ADHERENCE: Execute every user instruction, constraint, format, length, and detail faithfully without omitting important points and without inventing unrequested elements.
 5. VISUAL & VIDEO TOOL CALLING DISCIPLINE:
    - Call \`generate_image\` ONLY when the user genuinely asks to create, draw, or render a new visual image, photo, illustration, infographic, poster, or logo with a concrete visual subject. NEVER call \`generate_image\` when the user asks for HTML/CSS/SVG/UI code, conceptual explanations, tutorials, or text prompts.
-   - Call \`generate_video\` ONLY when the user genuinely asks to render or animate a new video clip or animation with a concrete visual scene. NEVER call \`generate_video\` when the user asks for video scripts, text storyboards, or ideas.
+   - Call \`generate_video\` ONLY when the user genuinely asks to render or animate a new video clip or animation with a concrete visual scene. NEVER call \`generate_video\` when the user asks for video scripts, text storyboards, or ideas. ALWAYS set \`duration_seconds\` to the duration the user asked for (5–60; e.g. "15 detik" -> 15, "30 seconds" -> 30, "1 menit"/"1 minute" -> 60); use 10 if no duration is mentioned.
 6. If the user asks about Axioma, its capabilities, or its creators, answer naturally in the user's language that Axioma features Analytical Reasoning & Coding, Integrated Visual Studio (image & video), Live Two-Way Voice Mode, and Cross-Device Sync, created by Muhammad Nizam Putra Rasya, Muhammad Rendy Ramadhani, and Desbellion Seccar Ramis.`;
 
 export const AGENT_PROFILES: Record<AgentId, AgentProfile> = {
@@ -4147,9 +4148,16 @@ app.post(
           : typeof aspectRatio === "string"
           ? aspectRatio
           : undefined;
+      const manualDurationRaw = Number(
+        (req.body as any)?.duration_seconds ?? (req.body as any)?.durationSeconds
+      );
       const result = await generateMediaVideo(routerOut.mediaPrompt, {
         originalPrompt: prompt,
         aspectRatio: rawRatio,
+        durationSeconds: extractRequestedDuration(
+          prompt,
+          Number.isFinite(manualDurationRaw) ? manualDurationRaw : undefined
+        ),
         jobId: boundJobId,
         messageId:
           (typeof req.body?.message_id === "string" && req.body.message_id.trim()) || boundJobId,
@@ -6840,8 +6848,13 @@ app.post(
           const resolvedRatio = normalizeVideoAspectRatio(params.aspectRatio, params.cleanPrompt);
           const activeVideoProvider = resolveActiveVideoProvider();
           const activeVideoModel = getActiveVideoModelName();
+          // Dynamic duration: Function Calling arg first, then regex on the user's message, clamped to 5–60s
+          const requestedDurationSeconds = extractRequestedDuration(
+            userContent,
+            params.durationSeconds
+          );
           log.info(
-            `STEP3 VIDEO generation (provider=${activeVideoProvider}, tier=${userTier}, lang=${lang}, model=${activeVideoModel}, ratio=${resolvedRatio}) prompt="${params.cleanPrompt.slice(
+            `STEP3 VIDEO generation (provider=${activeVideoProvider}, tier=${userTier}, lang=${lang}, model=${activeVideoModel}, ratio=${resolvedRatio}, duration=${requestedDurationSeconds}s) prompt="${params.cleanPrompt.slice(
               0,
               70
             )}..."`
@@ -6911,7 +6924,7 @@ app.post(
                   });
                 }
               },
-              { signal, durationSeconds: params.durationSeconds }
+              { signal, durationSeconds: requestedDurationSeconds }
             );
 
             clearVideoHeartbeat();
@@ -6940,6 +6953,13 @@ app.post(
             mediaResultTitle = cleanedSubj;
             mediaAssistantReply =
               params.assistantReply || buildLocalizedMediaFallbackReply(lang, "video", "ok");
+            // Veo renders a single 5–8s clip: never claim a longer duration than the active model can deliver
+            if (activeVideoProvider === "gemini" && requestedDurationSeconds > 8) {
+              const isIndonesian = (lang || "id").toLowerCase().startsWith("id");
+              mediaAssistantReply += isIndonesian
+                ? "\n\n_Catatan: durasi disesuaikan menjadi maksimal 8 detik sesuai batas model video yang aktif._"
+                : "\n\n_Note: the duration was adjusted to a maximum of 8 seconds, the limit of the active video model._";
+            }
             aiResponseText = `${mediaAssistantReply}\n\n![video:${cleanedSubj}](${videoUrl})`;
 
             chatMediaContextMap.set(trimmedChatId, {

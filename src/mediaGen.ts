@@ -259,7 +259,8 @@ export const GENERATE_VIDEO_DECLARATION: FunctionDeclaration = {
       },
       duration_seconds: {
         type: Type.NUMBER,
-        description: "Target clip duration in seconds (5 to 8). Defaults to 5.",
+        description:
+          "Requested video duration in seconds (5 to 60, default 10). ALWAYS fill this exactly according to the user's request, converting units: '15 detik' -> 15, '30 seconds' -> 30, '1 menit' / '1 minute' -> 60, '45 detik' -> 45. If the user does not mention a duration, use 10.",
       },
       mediaTitle: {
         type: Type.STRING,
@@ -1461,33 +1462,119 @@ export async function generateActiveImage(
 // 2b. Free Cinematic Slideshow Video Engine (`generateVideoWithSlideshow`)
 // ============================================================================
 
-function buildFallbackSlideshowScenes(cleanPrompt: string): [string, string, string] {
-  return [
-    `Wide cinematic establishing shot of ${cleanPrompt}, rich atmospheric lighting, ultra-detailed film photography, no text, no watermark`,
-    `Dynamic medium tracking shot of ${cleanPrompt}, natural motion and depth of field, cohesive colors and subject, cinematic color grading, no text, no watermark`,
-    `Dramatic close-up finale shot of ${cleanPrompt}, warm rim lighting, sharp focus, photorealistic cinematic finish, no text, no watermark`,
-  ];
+export const MIN_VIDEO_DURATION_SECONDS = 5;
+export const MAX_VIDEO_DURATION_SECONDS = 60;
+export const DEFAULT_VIDEO_DURATION_SECONDS = 10;
+const SLIDESHOW_FPS = 16;
+
+function clampVideoDuration(value: number): number {
+  return Math.min(
+    Math.max(Math.round(value), MIN_VIDEO_DURATION_SECONDS),
+    MAX_VIDEO_DURATION_SECONDS
+  );
+}
+
+/**
+ * Resolves the requested video duration (seconds):
+ * 1. Uses `toolDurationSeconds` (from Gemini Function Calling) when it is a valid number.
+ * 2. Otherwise parses the user's text (e.g. "15 detik", "30 sec", "1 menit", "1 menit 30 detik", "2 minutes").
+ * 3. Falls back to `DEFAULT_VIDEO_DURATION_SECONDS` (10s).
+ * The result is always clamped to the safe range 5–60 seconds.
+ */
+export function extractRequestedDuration(
+  userText?: string,
+  toolDurationSeconds?: number | null
+): number {
+  if (
+    typeof toolDurationSeconds === "number" &&
+    Number.isFinite(toolDurationSeconds) &&
+    toolDurationSeconds > 0
+  ) {
+    return clampVideoDuration(toolDurationSeconds);
+  }
+
+  const text = String(userText || "");
+  let totalSeconds = 0;
+  let matched = false;
+
+  const minuteRegex = /(\d+(?:[.,]\d+)?)\s*(menit|mnt|minutes?|mins?|分钟|分鐘|分|분)/gi;
+  const secondRegex = /(\d+(?:[.,]\d+)?)\s*(detik|dtk|seconds?|secs?|sec|秒|초)/gi;
+
+  let m: RegExpExecArray | null;
+  while ((m = minuteRegex.exec(text)) !== null) {
+    const n = Number.parseFloat((m[1] || "").replace(",", "."));
+    if (Number.isFinite(n)) {
+      totalSeconds += n * 60;
+      matched = true;
+    }
+  }
+  while ((m = secondRegex.exec(text)) !== null) {
+    const n = Number.parseFloat((m[1] || "").replace(",", "."));
+    if (Number.isFinite(n)) {
+      totalSeconds += n;
+      matched = true;
+    }
+  }
+
+  if (matched && totalSeconds > 0) {
+    return clampVideoDuration(totalSeconds);
+  }
+  return DEFAULT_VIDEO_DURATION_SECONDS;
+}
+
+/** `<=15s → 3 scenes`, `<=30s → 5`, `<=45s → 6`, `>45s (up to 60s) → 8`. */
+export function computeSlideshowSceneCount(durationSeconds: number): number {
+  if (durationSeconds <= 15) return 3;
+  if (durationSeconds <= 30) return 5;
+  if (durationSeconds <= 45) return 6;
+  return 8;
+}
+
+const FALLBACK_SHOT_TEMPLATES: readonly string[] = [
+  "Wide cinematic establishing shot of {p}, rich atmospheric lighting, ultra-detailed film photography",
+  "Dynamic medium tracking shot of {p}, natural motion and depth of field, cohesive colors",
+  "Low-angle dramatic perspective of {p}, strong depth, cinematic color grading",
+  "Detailed side-angle shot of {p}, soft volumetric light, crisp textures",
+  "Aerial sweeping view of {p}, expansive composition, golden-hour tones",
+  "Intimate over-the-shoulder shot of {p}, shallow depth of field, warm highlights",
+  "Slow push-in shot of {p}, moody atmosphere, subtle haze and light rays",
+  "Dramatic close-up finale shot of {p}, warm rim lighting, sharp focus, photorealistic cinematic finish",
+];
+
+function buildFallbackSlideshowScenes(cleanPrompt: string, sceneCount: number): string[] {
+  const scenes: string[] = [];
+  for (let i = 0; i < sceneCount; i++) {
+    // First = establishing shot, last = closing close-up, middle scenes cycle through variations.
+    const template =
+      i === 0
+        ? FALLBACK_SHOT_TEMPLATES[0]!
+        : i === sceneCount - 1
+          ? FALLBACK_SHOT_TEMPLATES[FALLBACK_SHOT_TEMPLATES.length - 1]!
+          : FALLBACK_SHOT_TEMPLATES[1 + ((i - 1) % (FALLBACK_SHOT_TEMPLATES.length - 2))]!;
+    scenes.push(`${template.replace("{p}", cleanPrompt)}, no text, no watermark`);
+  }
+  return scenes;
 }
 
 async function planSlideshowStoryboard(
   cleanPrompt: string,
+  sceneCount: number,
+  durationSeconds: number,
   signal?: AbortSignal
-): Promise<[string, string, string]> {
-  const fallbackScenes = buildFallbackSlideshowScenes(cleanPrompt);
+): Promise<string[]> {
+  const fallbackScenes = buildFallbackSlideshowScenes(cleanPrompt, sceneCount);
   if (!getGeminiApiKey()) {
     return fallbackScenes;
   }
 
   const flashModel = (process.env.GEMINI_FLASH_MODEL || "gemini-2.5-flash").trim();
   const storyboardInstruction = [
-    "Break the following video concept into a JSON array of EXACTLY 3 sequential, visually coherent English cinematic scene descriptions for an AI image generator.",
+    `Break the following video concept into a JSON array of EXACTLY ${sceneCount} sequential, visually coherent English cinematic scene descriptions for an AI image generator.`,
     "Rules:",
-    "1. Output ONLY a raw JSON array of 3 strings: [\"scene 1\", \"scene 2\", \"scene 3\"].",
-    "2. Keep the exact same main subject, environment, time of day, and visual style across all 3 scenes so they flow as one continuous 9-second video:",
-    "   - Scene 1: Wide establishing shot introducing the setting and subject.",
-    "   - Scene 2: Medium dynamic action/camera movement shot progressing the moment.",
-    "   - Scene 3: Dramatic close-up or atmospheric closing shot.",
-    "3. Each scene string must be 18–45 words, purely visual English, with NO watermarks or random text.",
+    `1. Output ONLY a raw JSON array of ${sceneCount} strings.`,
+    `2. Keep the same main subject, environment, time of day, and visual style across all ${sceneCount} scenes so they flow as one continuous ${durationSeconds}-second video.`,
+    "3. Progress the story in order: opening/establishing -> core action/development -> closing/finale.",
+    "4. Each scene string must be 18–45 words, purely visual English, with NO watermarks or random text.",
     "",
     `Video concept: ${cleanPrompt}`,
   ].join("\n");
@@ -1521,27 +1608,30 @@ async function planSlideshowStoryboard(
         ? parsed.scenes
         : null;
 
-    if (!candidateArray || candidateArray.length < 3) {
+    if (!candidateArray) {
       return fallbackScenes;
     }
 
-    const cleaned = candidateArray
-      .slice(0, 3)
-      .map((item: unknown) =>
-        typeof item === "string" ? sanitizeCleanMediaPrompt(item) : ""
-      )
+    const cleaned: string[] = candidateArray
+      .map((item: unknown) => (typeof item === "string" ? sanitizeCleanMediaPrompt(item) : ""))
       .filter((s: string) => s.length >= 10);
 
-    if (cleaned.length === 3) {
-      return [cleaned[0]!, cleaned[1]!, cleaned[2]!];
+    if (cleaned.length === 0) {
+      return fallbackScenes;
     }
-    return fallbackScenes;
+
+    // Too many → trim; too few → pad the remainder with deterministic fallback shots.
+    const result = cleaned.slice(0, sceneCount);
+    for (let i = result.length; i < sceneCount; i++) {
+      result.push(fallbackScenes[i]!);
+    }
+    return result;
   } catch (err: any) {
     if (signal?.aborted) {
       throw err;
     }
     console.warn(
-      `[SlideshowStoryboard] Falling back to 3 deterministic shot variations: ${sanitizeMediaSecretString(
+      `[SlideshowStoryboard] Falling back to ${sceneCount} deterministic shot variations: ${sanitizeMediaSecretString(
         err?.message || err
       )}`
     );
@@ -1564,43 +1654,59 @@ function getSlideshowVideoGeometry(aspectRatio: VideoAspectRatio): {
   return { outW: 720, outH: 406, overscanW: 864, overscanH: 488 };
 }
 
-function runFfmpegSlideshowRender(params: {
-  ffmpegBin: string;
-  scenePaths: [string, string, string];
+/**
+ * Builds the FFmpeg arguments for an N-scene slideshow.
+ * Duration formula:
+ *   secondsPerScene = durationSeconds / sceneCount
+ *   framesPerScene  = ceil(secondsPerScene * fps)      (zoompan d=framesPerScene:fps=fps)
+ *   total frames    = sceneCount * framesPerScene >= durationSeconds * fps
+ *   output `-t durationSeconds` trims the tail so the file is exactly the requested length.
+ */
+export function buildSlideshowFfmpegArgs(params: {
+  scenePaths: string[];
   outputPath: string;
   aspectRatio: VideoAspectRatio;
-  signal?: AbortSignal;
-}): Promise<void> {
-  const { ffmpegBin, scenePaths, outputPath, aspectRatio, signal } = params;
+  durationSeconds: number;
+  fps?: number;
+}): string[] {
+  const { scenePaths, outputPath, aspectRatio, durationSeconds } = params;
+  const fps = params.fps ?? SLIDESHOW_FPS;
+  const sceneCount = scenePaths.length;
   const { outW, outH, overscanW, overscanH } = getSlideshowVideoGeometry(aspectRatio);
 
-  // 3 seconds per scene @ 24 fps = 72 frames per scene (~9.0 seconds total).
-  // Modest overscan + single-thread ultrafast H.264 keeps peak memory well within Render 512MB RAM.
-  const filterComplex = [
-    `[0:v]scale=${overscanW}:${overscanH}:force_original_aspect_ratio=increase,crop=${overscanW}:${overscanH},setsar=1,zoompan=z='min(zoom+0.0016,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=72:s=${outW}x${outH}:fps=24,fade=t=in:st=0:d=0.25,fade=t=out:st=2.75:d=0.25[v0]`,
-    `[1:v]scale=${overscanW}:${overscanH}:force_original_aspect_ratio=increase,crop=${overscanW}:${overscanH},setsar=1,zoompan=z='if(eq(on,1),1.12,max(1.0,zoom-0.0016))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=72:s=${outW}x${outH}:fps=24,fade=t=in:st=0:d=0.25,fade=t=out:st=2.75:d=0.25[v1]`,
-    `[2:v]scale=${overscanW}:${overscanH}:force_original_aspect_ratio=increase,crop=${overscanW}:${overscanH},setsar=1,zoompan=z='min(zoom+0.0015,1.11)':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=72:s=${outW}x${outH}:fps=24,fade=t=in:st=0:d=0.25,fade=t=out:st=2.75:d=0.25[v2]`,
-    `[v0][v1][v2]concat=n=3:v=1:a=0,format=yuv420p[outv]`,
-  ].join(";");
+  const secondsPerScene = Number((durationSeconds / sceneCount).toFixed(2));
+  const framesPerScene = Math.max(1, Math.ceil(secondsPerScene * fps));
+  const fadeDur = Math.min(0.25, secondsPerScene / 4);
+  const fadeOutStart = Math.max(0, secondsPerScene - fadeDur).toFixed(2);
+  const zoomStep = (0.12 / framesPerScene).toFixed(6);
 
-  const ffmpegArgs = [
-    "-y",
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-i",
-    scenePaths[0],
-    "-i",
-    scenePaths[1],
-    "-i",
-    scenePaths[2],
+  const filterParts: string[] = [];
+  for (let i = 0; i < sceneCount; i++) {
+    const zoomExpr =
+      i % 2 === 0
+        ? `min(zoom+${zoomStep},1.12)`
+        : `if(eq(on,1),1.12,max(1.0,zoom-${zoomStep}))`;
+    filterParts.push(
+      `[${i}:v]scale=${overscanW}:${overscanH}:force_original_aspect_ratio=increase,crop=${overscanW}:${overscanH},setsar=1,zoompan=z='${zoomExpr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${framesPerScene}:s=${outW}x${outH}:fps=${fps},fade=t=in:st=0:d=${fadeDur.toFixed(
+        2
+      )},fade=t=out:st=${fadeOutStart}:d=${fadeDur.toFixed(2)}[v${i}]`
+    );
+  }
+  const concatInputs = Array.from({ length: sceneCount }, (_, i) => `[v${i}]`).join("");
+  filterParts.push(`${concatInputs}concat=n=${sceneCount}:v=1:a=0,format=yuv420p[outv]`);
+
+  const args: string[] = ["-y", "-hide_banner", "-loglevel", "error"];
+  for (const p of scenePaths) {
+    args.push("-i", p);
+  }
+  args.push(
     "-filter_complex",
-    filterComplex,
+    filterParts.join(";"),
     "-map",
     "[outv]",
     "-an",
     "-r",
-    "24",
+    String(fps),
     "-c:v",
     "libx264",
     "-preset",
@@ -1613,8 +1719,30 @@ function runFfmpegSlideshowRender(params: {
     "+faststart",
     "-threads",
     "1",
+    "-t",
+    String(durationSeconds),
+    outputPath
+  );
+  return args;
+}
+
+function runFfmpegSlideshowRender(params: {
+  ffmpegBin: string;
+  scenePaths: string[];
+  outputPath: string;
+  aspectRatio: VideoAspectRatio;
+  durationSeconds: number;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { ffmpegBin, scenePaths, outputPath, aspectRatio, durationSeconds, signal } = params;
+  const ffmpegArgs = buildSlideshowFfmpegArgs({
+    scenePaths,
     outputPath,
-  ];
+    aspectRatio,
+    durationSeconds,
+  });
+  // Longer videos need more encoding time on a single thread: 90s minimum, ~4s per output second, 10 min cap.
+  const renderTimeoutMs = Math.min(600_000, Math.max(90_000, durationSeconds * 4_000));
 
   return new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
@@ -1650,11 +1778,13 @@ function runFfmpegSlideshowRender(params: {
       if (!settled) {
         settled = true;
         signal?.removeEventListener("abort", onAbort);
-        const timeoutErr: any = new Error("FFmpeg video rendering timed out after 90s.");
+        const timeoutErr: any = new Error(
+          `FFmpeg video rendering timed out after ${Math.round(renderTimeoutMs / 1000)}s.`
+        );
         timeoutErr.status = 504;
         reject(timeoutErr);
       }
-    }, 90_000);
+    }, renderTimeoutMs);
 
     signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -1689,17 +1819,19 @@ function runFfmpegSlideshowRender(params: {
 }
 
 /**
- * Generates a real ~9-second H.264 `.mp4` video 100% free without paid video billing:
- * 1. Plans 3 coherent English cinematic scenes with Gemini Flash (`15%`).
- * 2. Renders 3 scene frames via `generateImageWithCloudflare` (`35%`, `50%`, `65%`).
- * 3. Assembles a 9s `.mp4` (3s/scene, smooth `zoompan` Ken Burns motion, `-preset ultrafast -crf 28 -pix_fmt yuv420p -movflags +faststart -threads 1`) via `ffmpeg-static`.
- * 4. Uploads `.mp4` to Supabase Storage (`videos/<timestamp>-<uuid>.mp4`), falling back to `/api/media/video/:id` (30m TTL, Range-enabled), and cleans all temp files in `finally`.
+ * Generates a real H.264 `.mp4` video (5–60 seconds) 100% free without paid video billing:
+ * 1. Plans `sceneCount` coherent English cinematic scenes with Gemini Flash (`15%`).
+ * 2. Renders each scene frame via `generateImageWithCloudflare` (progress `15% → 70%`).
+ * 3. Assembles the `.mp4` via `ffmpeg-static` (`fps=16`, `framesPerScene = ceil(secondsPerScene * fps)`, output `-t durationSeconds`),
+ *    emitting a progress heartbeat every 5s while FFmpeg runs.
+ * 4. Uploads to Supabase Storage (`videos/<timestamp>-<uuid>.mp4`) or the Range-enabled `/api/media/video/:id` proxy, and cleans all temp files in `finally`.
  */
 export async function generateVideoWithSlideshow(
   prompt: string,
   aspectRatio?: string,
+  durationSeconds: number = DEFAULT_VIDEO_DURATION_SECONDS,
   onProgress?: (update: VideoProgressUpdate) => void | Promise<void>,
-  options?: { signal?: AbortSignal; durationSeconds?: number }
+  options?: { signal?: AbortSignal }
 ): Promise<NativeGeminiVideoOutput> {
   const cleanPrompt = sanitizeCleanMediaPrompt(prompt);
   if (!cleanPrompt) {
@@ -1724,6 +1856,10 @@ export async function generateVideoWithSlideshow(
   }
 
   const resolvedRatio = normalizeVideoAspectRatio(aspectRatio, cleanPrompt);
+  const targetDuration = clampVideoDuration(
+    Number.isFinite(durationSeconds) ? durationSeconds : DEFAULT_VIDEO_DURATION_SECONDS
+  );
+  const sceneCount = computeSlideshowSceneCount(targetDuration);
   const signal = options?.signal;
   const startedAt = Date.now();
   const tempJobDir = path.join(os.tmpdir(), `axioma-slideshow-${Date.now()}-${randomUUID()}`);
@@ -1731,6 +1867,13 @@ export async function generateVideoWithSlideshow(
     (process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() &&
       (process.env.CLOUDFLARE_API_TOKEN || "").trim()
   );
+  let assemblyHeartbeat: ReturnType<typeof setInterval> | null = null;
+  const stopAssemblyHeartbeat = () => {
+    if (assemblyHeartbeat !== null) {
+      clearInterval(assemblyHeartbeat);
+      assemblyHeartbeat = null;
+    }
+  };
 
   try {
     await onProgress?.({
@@ -1740,26 +1883,21 @@ export async function generateVideoWithSlideshow(
       message: "Menyusun storyboard adegan...",
     });
 
-    const scenes = await planSlideshowStoryboard(cleanPrompt, signal);
+    const scenes = await planSlideshowStoryboard(cleanPrompt, sceneCount, targetDuration, signal);
     await fs.promises.mkdir(tempJobDir, { recursive: true });
 
-    const sceneProgressSteps: Array<{ percent: number; stage: string }> = [
-      { percent: 35, stage: "Merender adegan 1/3..." },
-      { percent: 50, stage: "Merender adegan 2/3..." },
-      { percent: 65, stage: "Merender adegan 3/3..." },
-    ];
-
     const scenePaths: string[] = [];
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < sceneCount; i++) {
       if (signal?.aborted) {
         throw new Error("Permintaan dibatalkan sebelum video selesai.");
       }
-      const stepMeta = sceneProgressSteps[i]!;
+      // Linear progress from 15% (start) to 70% (all scenes rendered)
+      const percent = Math.round(15 + (55 * (i + 1)) / sceneCount);
       await onProgress?.({
         elapsedMs: Date.now() - startedAt,
         pollCount: i + 2,
-        percent: stepMeta.percent,
-        message: stepMeta.stage,
+        percent,
+        message: `Merender adegan ${i + 1}/${sceneCount}...`,
       });
 
       const sceneImg = hasCloudflareCreds
@@ -1777,19 +1915,39 @@ export async function generateVideoWithSlideshow(
       scenePaths.push(sceneFile);
     }
 
+    // Heartbeat every 5s while FFmpeg runs so proxies (Render) never drop the SSE stream.
+    let assemblyTick = 0;
+    await onProgress?.({
+      elapsedMs: Date.now() - startedAt,
+      pollCount: sceneCount + 2,
+      percent: 72,
+      message: `Merakit video ${targetDuration} detik...`,
+    });
+    assemblyHeartbeat = setInterval(() => {
+      assemblyTick += 1;
+      void onProgress?.({
+        elapsedMs: Date.now() - startedAt,
+        pollCount: sceneCount + 2 + assemblyTick,
+        percent: Math.min(84, 72 + assemblyTick * 2),
+        message: `Merakit video ${targetDuration} detik...`,
+      });
+    }, 5_000);
+
     const outputMp4Path = path.join(tempJobDir, "rendered.mp4");
     await runFfmpegSlideshowRender({
       ffmpegBin,
-      scenePaths: [scenePaths[0]!, scenePaths[1]!, scenePaths[2]!],
+      scenePaths,
       outputPath: outputMp4Path,
       aspectRatio: resolvedRatio,
+      durationSeconds: targetDuration,
       signal,
     });
+    stopAssemblyHeartbeat();
 
     await onProgress?.({
       elapsedMs: Date.now() - startedAt,
-      pollCount: 5,
-      percent: 85,
+      pollCount: sceneCount + 20,
+      percent: 88,
       message: "Menyelesaikan file video...",
     });
 
@@ -1830,14 +1988,15 @@ export async function generateVideoWithSlideshow(
   } catch (err: any) {
     throw classifyAndLogGeminiMediaError(err, "video", "slideshow-flux-ffmpeg");
   } finally {
+    stopAssemblyHeartbeat();
     await fs.promises.rm(tempJobDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
 /**
  * Dispatches video generation according to `VIDEO_PROVIDER`:
- * - `"slideshow"` (default): 100% free Storyboard + Cloudflare Flux + `ffmpeg-static` MP4 synthesis
- * - `"gemini"`: Native Google Veo (`ai.models.generateVideos` + operation polling)
+ * - `"slideshow"` (default): free Storyboard + Cloudflare Flux + `ffmpeg-static` MP4 synthesis (5–60s)
+ * - `"gemini"`: Native Google Veo (single clip, model limit 5–8s)
  */
 export async function generateActiveVideo(
   prompt: string,
@@ -1848,8 +2007,15 @@ export async function generateActiveVideo(
   if (resolveActiveVideoProvider() === "gemini") {
     return generateVideoWithGemini(prompt, aspectRatio, onProgress, options);
   }
-  return generateVideoWithSlideshow(prompt, aspectRatio, onProgress, options);
+  return generateVideoWithSlideshow(
+    prompt,
+    aspectRatio,
+    options?.durationSeconds ?? DEFAULT_VIDEO_DURATION_SECONDS,
+    onProgress,
+    { signal: options?.signal }
+  );
 }
+
 
 // ============================================================================
 // High-Level Wrappers Used by Manual Endpoints & Chat Media Pipeline
@@ -1954,6 +2120,7 @@ export interface GenerateVideoOptions {
   messageId?: string;
   chatId?: string;
   userId?: string;
+  durationSeconds?: number;
   signal?: AbortSignal;
   onProgress?: (update: VideoProgressUpdate) => void | Promise<void>;
 }
@@ -1985,7 +2152,10 @@ export async function generateMediaVideo(
     cleanMediaPrompt,
     opts.aspectRatio || normalizeVideoAspectRatio(undefined, `${originalPrompt} ${cleanMediaPrompt}`),
     opts.onProgress,
-    { signal: opts.signal }
+    {
+      signal: opts.signal,
+      durationSeconds: extractRequestedDuration(originalPrompt, opts.durationSeconds),
+    }
   );
 
   return {
