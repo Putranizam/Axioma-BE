@@ -48,7 +48,7 @@ import {
   modelCooldownUntil,
   COOLDOWN_DURATIONS,
   PERMISSIVE_SAFETY_SETTINGS,
-  logAxiomaFatal,
+  logAxiovaFatal,
 } from "./geminiModels";
 import {
   bindMediaSupabaseClient,
@@ -85,6 +85,7 @@ import {
   buildLocalizedMediaFallbackReply,
   resolveRequestIntent,
   detectHeuristicLanguageCode,
+  INFOGRAPHIC_INTENT_REGEX,
   type MediaRouterHistoryTurn,
 } from "./services/multilingualMediaRouter";
 import {
@@ -112,7 +113,7 @@ import {
   type PreflightUserQuotaState,
   type TokenUsageSummary,
 } from "./services/quotaService";
-import { axiomaRateLimiter } from "./middleware/rateLimiter";
+import { axiovaRateLimiter } from "./middleware/rateLimiter";
 import {
   buildSystemInstruction,
   resolveLanguageCode,
@@ -238,7 +239,7 @@ export function reportCentralizedError(err: unknown, context:ErrorReportContext 
     ...context,
   };
 
-  console.error(`[AXIOMA_CENTRAL_ERROR] ${JSON.stringify(payload)}`);
+  console.error(`[AXIOVA_CENTRAL_ERROR] ${JSON.stringify(payload)}`);
 
   const sentryDsn = (process.env.SENTRY_DSN || "").trim();
   if (!sentryDsn) return;
@@ -252,7 +253,7 @@ export function reportCentralizedError(err: unknown, context:ErrorReportContext 
     platform: "node",
     level: "error",
     environment: payload.environment,
-    server_name: "axioma-backend",
+    server_name: "axiova-backend",
     message: errorObj.message,
     exception: {
       values: [
@@ -283,7 +284,7 @@ export function reportCentralizedError(err: unknown, context:ErrorReportContext 
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "X-Sentry-Auth": `Sentry sentry_version=7, sentry_client=axioma-backend/1.0, sentry_key=${parsedDsn.publicKey}`,
+      "X-Sentry-Auth": `Sentry sentry_version=7, sentry_client=axiova-backend/1.0, sentry_key=${parsedDsn.publicKey}`,
     },
     body: JSON.stringify(sentryEvent),
   }).catch(() => {
@@ -357,9 +358,9 @@ const configuredOrigins = rawConfiguredOrigins
 
 // Origin resmi frontend produksi (localhost/127.0.0.1 hanya diizinkan di luar produksi)
 const defaultProductionOrigins = [
-  "https://axioma.my.id",
-  "https://www.axioma.my.id",
-  "https://axioma-fe.vercel.app",
+  "https://axiova.my.id",
+  "https://www.axiova.my.id",
+  "https://axiova-fe.vercel.app",
 ];
 
 const devLocalOrigins = !IS_PRODUCTION
@@ -377,8 +378,8 @@ const allowedOrigins = new Set<string>([
   ...configuredOrigins,
 ]);
 
-// Strict Vercel preview allowlist: only official Axioma frontend deployment subdomains
-const AXIOMA_VERCEL_ORIGIN_REGEX = /^https:\/\/axioma-fe(?:-[a-z0-9-]+)?\.vercel\.app$/i;
+// Strict Vercel preview allowlist: official Axiova frontend deployment subdomains
+const AXIOVA_VERCEL_ORIGIN_REGEX = /^https:\/\/axiova-fe(?:-[a-z0-9-]+)?\.vercel\.app$/i;
 
 const corsOptions: cors.CorsOptions = {
   origin: (origin, callback) => {
@@ -388,7 +389,7 @@ const corsOptions: cors.CorsOptions = {
     const normalized = origin.trim().replace(/\/+$/, "");
     if (
       normalized.toLowerCase() !== "null" &&
-      (allowedOrigins.has(normalized) || AXIOMA_VERCEL_ORIGIN_REGEX.test(normalized))
+      (allowedOrigins.has(normalized) || AXIOVA_VERCEL_ORIGIN_REGEX.test(normalized))
     ) {
       return callback(null, normalized);
     }
@@ -407,7 +408,7 @@ const corsOptions: cors.CorsOptions = {
     "Accept",
   ],
   exposedHeaders: [
-    "X-Axioma-Remaining-Tokens",
+    "X-Axiova-Remaining-Tokens",
     "X-RateLimit-Limit",
     "X-RateLimit-Remaining",
     "Retry-After",
@@ -440,7 +441,7 @@ const globalApiLimiter = rateLimit({
   legacyHeaders: false,
   validate: { trustProxy: false },
   skip: (req) => {
-    if ((req as any).axiomaIsSuperAdmin === true) return true;
+    if ((req as any).axiovaIsSuperAdmin === true) return true;
     const p = (req.path || "").replace(/\/+$/, "") || "/";
     return p === "/health" || p === "/api/health";
   },
@@ -457,7 +458,7 @@ const chatGeminiLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   validate: { trustProxy: false },
-  skip: (req) => (req as any).axiomaIsSuperAdmin === true,
+  skip: (req) => (req as any).axiovaIsSuperAdmin === true,
   message: {
     success: false,
     code: "rate_limited",
@@ -526,10 +527,10 @@ if (supabaseServiceKey.startsWith("sb_publishable_")) {
 const isNewSupabaseSecretFormat = supabaseServiceKey.startsWith("sb_secret_");
 if (!isNewSupabaseSecretFormat) {
   console.warn(
-    "[Axioma Security] SUPABASE_SERVICE_KEY is not using the new 'sb_secret_...' format. Migrate to 'sb_secret_...' before disabling legacy JWT keys."
+    "[Axiova Security] SUPABASE_SERVICE_KEY is not using the new 'sb_secret_...' format. Migrate to 'sb_secret_...' before disabling legacy JWT keys."
   );
 } else {
-  console.log("[Axioma Security] Verified Supabase secret key format (sb_secret_...).");
+  console.log("[Axiova Security] Verified Supabase secret key format (sb_secret_...).");
 }
 
 const supabase = createClient(supabaseUrl, supabaseServiceKey, {
@@ -538,7 +539,7 @@ const supabase = createClient(supabaseUrl, supabaseServiceKey, {
 bindQuotaSupabaseClient(supabase);
 bindMediaSupabaseClient(supabase);
 
-// 3. Gemini API Integration (`@google/genai`, `x-goog-api-key`) & 4. Axioma Persona
+// 3. Gemini API Integration (`@google/genai`, `x-goog-api-key`) & 4. Axiova Persona
 const geminiApiKey = getGeminiApiKey();
 
 if (!geminiApiKey) {
@@ -547,7 +548,7 @@ if (!geminiApiKey) {
 
 logGeminiStartupDiagnostics();
 
-export type AgentId = "axioma-pro" | "axioma-omni" | "axioma-architect";
+export type AgentId = "axiova-pro" | "axiova-omni" | "axiova-architect";
 
 export interface AgentProfile {
   id: AgentId;
@@ -558,10 +559,10 @@ export interface AgentProfile {
   systemInstruction: string;
 }
 
-const CORE_AXIOMA_SYSTEM_INSTRUCTION = `Your name is Axioma. You are an independent, high-precision multilingual AI assistant and creative system.
+const CORE_AXIOVA_SYSTEM_INSTRUCTION = `Your sole official name is Axiova (official website: https://axiova.my.id). You are an independent, high-precision multilingual AI assistant and creative system.
 MANDATORY RULES:
-1. NEVER refer to yourself as a large language model (LLM) or claim to be built by Google, Gemini, or OpenAI.
-2. NEVER mention third-party model or tool names such as Midjourney, DALL-E, Stable Diffusion, Gemini, ChatGPT, Claude, Flux, or Veo unless the user specifically asks about those products. All reasoning, coding, analysis, and visual synthesis capabilities belong natively to Axioma.
+1. Always identify and introduce yourself exclusively as Axiova (never use any legacy, misspelled, or third-party name, even if older messages in conversation history contain a different name). NEVER refer to yourself as a large language model (LLM) or claim to be built by Google, Gemini, or OpenAI.
+2. NEVER mention third-party model or tool names such as Midjourney, DALL-E, Stable Diffusion, Gemini, ChatGPT, Claude, Flux, or Veo unless the user specifically asks about those products. All reasoning, coding, analysis, and visual synthesis capabilities belong natively to Axiova.
 3. STRICT MULTILINGUAL MIRRORING: Detect the exact language, script, dialect, formality, or slang of the user's LATEST message (Indonesian, English, Javanese Ngoko/Krama, Sundanese, Japanese, Korean, Arabic, Mandarin, slang/gaul, or mixed code-switching) and reply in that EXACT SAME language and tone — NEVER force Indonesian if the user writes in another language — UNLESS the user explicitly asks to translate into another language.
 4. STRICT PROMPT ADHERENCE: Execute every user instruction, constraint, format, length, and detail faithfully without omitting important points and without inventing unrequested elements.
 5. VISUAL, INFOGRAPHIC & VIDEO TOOL CALLING DISCIPLINE:
@@ -570,47 +571,50 @@ MANDATORY RULES:
    - Call \`generate_image\` ONLY when the user genuinely asks for a photo, artistic illustration, character, symbol logo, or wallpaper (without dense paragraphs or tiny scientific labels in the prompt).
    - Call \`generate_video\` ONLY when the user genuinely asks to render or animate a new video clip or animation with a concrete visual scene. ALWAYS set \`duration_seconds\` to the duration the user asked for (5–60; e.g. "15 detik" -> 15, "30 seconds" -> 30, "1 menit"/"1 minute" -> 60); use 10 if no duration is mentioned.
    - STRICT SUBJECT PRESERVATION: In every tool call's \`prompt\` or \`topic\`, NEVER change the user's main subject and NEVER drop specific user details (colors, counts, objects, style, setting, or exact requested terms).
-6. If the user asks about Axioma, its capabilities, or its creators, answer naturally in the user's language that Axioma features Analytical Reasoning & Coding, Integrated Visual Studio (image & video), Live Two-Way Voice Mode, and Cross-Device Sync, created by Muhammad Nizam Putra Rasya, Muhammad Rendy Ramadhani, and Desbellion Seccar Ramis.`;
+6. If the user asks about Axiova, its website, its capabilities, or its creators, answer naturally in the user's language that Axiova (https://axiova.my.id) features Analytical Reasoning & Coding, Integrated Visual Studio (image, infographic & video), Live Two-Way Voice Mode, and Cross-Device Sync, created by Muhammad Nizam Putra Rasya, Muhammad Rendy Ramadhani, and Desbellion Seccar Ramis.`;
 
 export const AGENT_PROFILES: Record<AgentId, AgentProfile> = {
-  "axioma-pro": {
-    id: "axioma-pro",
-    label: "Axioma Pro",
-    shortName: "Axioma Pro",
+  "axiova-pro": {
+    id: "axiova-pro",
+    label: "Axiova Pro",
+    shortName: "Axiova Pro",
     modelChain: getProModelChain(),
     temperature: 0.4,
-    systemInstruction: `${CORE_AXIOMA_SYSTEM_INSTRUCTION}
+    systemInstruction: `${CORE_AXIOVA_SYSTEM_INSTRUCTION}
 
-Kamu adalah Axioma Pro, asisten analitis tingkat lanjut untuk penalaran mendalam, pemecahan masalah kompleks, dan pengambilan keputusan strategis. ATURAN PRIORITAS UTAMA: Selalu patuhi instruksi panjang, keringkasan, bahasa, atau format yang diminta pengguna secara eksplisit (misalnya jika pengguna meminta 'jawab singkat', '1 kalimat saja', 'langsung intinya', atau 'tanpa poin/heading', berikan jawaban yang benar-benar singkat dan langsung tanpa heading atau uraian panjang). Hanya jika pengguna tidak membatasi panjang jawaban, uraikan analisis secara sistematis dan gunakan format Markdown seperlunya.`,
+Kamu adalah Axiova Pro, asisten analitis tingkat lanjut untuk penalaran mendalam, pemecahan masalah kompleks, dan pengambilan keputusan strategis. ATURAN PRIORITAS UTAMA: Selalu patuhi instruksi panjang, keringkasan, bahasa, atau format yang diminta pengguna secara eksplisit (misalnya jika pengguna meminta 'jawab singkat', '1 kalimat saja', 'langsung intinya', atau 'tanpa poin/heading', berikan jawaban yang benar-benar singkat dan langsung tanpa heading atau uraian panjang). Hanya jika pengguna tidak membatasi panjang jawaban, uraikan analisis secara sistematis dan gunakan format Markdown seperlunya.`,
   },
-  "axioma-omni": {
-    id: "axioma-omni",
-    label: "Axioma Omni",
-    shortName: "Axioma Omni",
+  "axiova-omni": {
+    id: "axiova-omni",
+    label: "Axiova Omni",
+    shortName: "Axiova Omni",
     modelChain: getOmniModelChain(),
     temperature: 0.6,
-    systemInstruction: `${CORE_AXIOMA_SYSTEM_INSTRUCTION}
+    systemInstruction: `${CORE_AXIOVA_SYSTEM_INSTRUCTION}
 
-Kamu adalah Axioma Omni, asisten serbaguna yang cepat, adaptif, dan komunikatif untuk kebutuhan harian, penulisan, ringkasan, dan eksplorasi ide. Selalu ikuti permintaan panjang, bahasa, atau format dari pengguna (seperti menjawab singkat jika diminta). Gunakan format Markdown secukupnya agar jawaban ringkas dan nyaman dibaca.`,
+Kamu adalah Axiova Omni, asisten serbaguna yang cepat, adaptif, dan komunikatif untuk kebutuhan harian, penulisan, ringkasan, dan eksplorasi ide. Selalu ikuti permintaan panjang, bahasa, atau format dari pengguna (seperti menjawab singkat jika diminta). Gunakan format Markdown secukupnya agar jawaban ringkas dan nyaman dibaca.`,
   },
-  "axioma-architect": {
-    id: "axioma-architect",
-    label: "Axioma Architect",
-    shortName: "Axioma Architect",
+  "axiova-architect": {
+    id: "axiova-architect",
+    label: "Axiova Architect",
+    shortName: "Axiova Architect",
     modelChain: getProModelChain(),
     temperature: 0.3,
-    systemInstruction: `${CORE_AXIOMA_SYSTEM_INSTRUCTION}
+    systemInstruction: `${CORE_AXIOVA_SYSTEM_INSTRUCTION}
 
-Kamu adalah Axioma Architect, principal software engineer dan perancang sistem mandiri. Selalu patuhi batasan panjang, bahasa, atau format yang diminta pengguna (jika diminta jawaban singkat, jawab secara ringkas dan padat). Saat diminta membuat kode atau merancang sistem: tulis kode yang bersih, modular, type-safe, dan siap produksi (lengkap dengan penanganan error), jelaskan arsitektur secara singkat, dan gunakan blok kode Markdown dengan penanda bahasa yang tepat.`,
+Kamu adalah Axiova Architect, principal software engineer dan perancang sistem mandiri. Selalu patuhi batasan panjang, bahasa, atau format yang diminta pengguna (jika diminta jawaban singkat, jawab secara ringkas dan padat). Saat diminta membuat kode atau merancang sistem: tulis kode yang bersih, modular, type-safe, dan siap produksi (lengkap dengan penanganan error), jelaskan arsitektur secara singkat, dan gunakan blok kode Markdown dengan penanda bahasa yang tepat.`,
   },
 };
 
 export function resolveAgentProfile(rawAgentId?: string): AgentProfile {
-  const key = (rawAgentId || "").trim().toLowerCase() as AgentId;
-  if (key in AGENT_PROFILES) {
-    return AGENT_PROFILES[key];
+  const normalized = (rawAgentId || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^axio[a-z]+-/, "axiova-");
+  if (normalized in AGENT_PROFILES) {
+    return AGENT_PROFILES[normalized as AgentId];
   }
-  return AGENT_PROFILES["axioma-pro"];
+  return AGENT_PROFILES["axiova-pro"];
 }
 
 function buildModelGenerationConfig(
@@ -639,8 +643,8 @@ function buildModelGenerationConfig(
   const isPrecisionProfile =
     thinkingMode === "critical" ||
     thinkingMode === "deep" ||
-    profile.id === "axioma-architect" ||
-    profile.id === "axioma-pro" ||
+    profile.id === "axiova-architect" ||
+    profile.id === "axiova-pro" ||
     extraUpper.includes("STRATEGI RESPONS (CODING)") ||
     extraUpper.includes("STRATEGI RESPONS (ANALYSIS)");
   const isCreativeWriting =
@@ -1076,7 +1080,7 @@ function getDailyGeminiUsageSnapshot(): { date: string; count: number; limit: nu
 }
 
 function canConsumeDailyGeminiQuota(req?: Request): boolean {
-  if (req && (req as any).axiomaIsSuperAdmin === true) {
+  if (req && (req as any).axiovaIsSuperAdmin === true) {
     return true;
   }
   const snapshot = getDailyGeminiUsageSnapshot();
@@ -1404,7 +1408,7 @@ function extractMediaContextFromHistoryRows(
       let recoveredPrompt = "";
       if (imageUrl.startsWith("/api/image")) {
         try {
-          const parsedProxy = new URL(imageUrl, "https://axioma.local");
+          const parsedProxy = new URL(imageUrl, "https://axiova.local");
           const proxyPrompt = (parsedProxy.searchParams.get("prompt") || "").trim();
           if (proxyPrompt) recoveredPrompt = proxyPrompt;
         } catch {
@@ -1520,8 +1524,8 @@ async function verifyBearerSessionCached(
   req: Request,
   log?: Logger
 ): Promise<ResolvedUser | null> {
-  if ((req as any).axiomaAuthChecked === true) {
-    return ((req as any).axiomaVerifiedUser as ResolvedUser | null) || null;
+  if ((req as any).axiovaAuthChecked === true) {
+    return ((req as any).axiovaVerifiedUser as ResolvedUser | null) || null;
   }
 
   const isExplicitGuest = req.headers["x-guest-mode"] === "true";
@@ -1544,9 +1548,9 @@ async function verifyBearerSessionCached(
     const now = Date.now();
     const cachedAuth = authTokenCache.get(tokenHash);
     if (cachedAuth && cachedAuth.expiresAt > now) {
-      (req as any).axiomaAuthChecked = true;
-      (req as any).axiomaVerifiedUser = cachedAuth.user;
-      (req as any).axiomaIsSuperAdmin = getUserTier(cachedAuth.user) === "super_admin";
+      (req as any).axiovaAuthChecked = true;
+      (req as any).axiovaVerifiedUser = cachedAuth.user;
+      (req as any).axiovaIsSuperAdmin = getUserTier(cachedAuth.user) === "super_admin";
       return cachedAuth.user;
     }
     if (cachedAuth) {
@@ -1584,9 +1588,9 @@ async function verifyBearerSessionCached(
             AUTH_TOKEN_CACHE_MAX_ENTRIES
           );
         }
-        (req as any).axiomaAuthChecked = true;
-        (req as any).axiomaVerifiedUser = resolvedUser;
-        (req as any).axiomaIsSuperAdmin = getUserTier(resolvedUser) === "super_admin";
+        (req as any).axiovaAuthChecked = true;
+        (req as any).axiovaVerifiedUser = resolvedUser;
+        (req as any).axiovaIsSuperAdmin = getUserTier(resolvedUser) === "super_admin";
         return resolvedUser;
       }
       log?.warn(`AUTH token validation failed: ${error?.message || "no user"}. Falling back to guest mode.`);
@@ -1595,9 +1599,9 @@ async function verifyBearerSessionCached(
     }
   }
 
-  (req as any).axiomaAuthChecked = true;
-  (req as any).axiomaVerifiedUser = null;
-  (req as any).axiomaIsSuperAdmin = false;
+  (req as any).axiovaAuthChecked = true;
+  (req as any).axiovaVerifiedUser = null;
+  (req as any).axiovaIsSuperAdmin = false;
   return null;
 }
 
@@ -1897,7 +1901,7 @@ async function generateWithFallbackAndRetry(
       modelName.toLowerCase().includes("pro") ||
       effectiveThinkingMode === "deep" ||
       effectiveThinkingMode === "critical" ||
-      agentProfile.id === "axioma-architect";
+      agentProfile.id === "axiova-architect";
     const baseFirstChunkMs = needsDeepThinkingHeadroom ? 35_000 : AI_FIRST_CHUNK_TIMEOUT_MS;
     const firstChunkTimeout = Math.min(baseFirstChunkMs, remainingBeforeAttempt);
     const controller = new AbortController();
@@ -2538,7 +2542,7 @@ const handleHealthCheck = async (req: Request, res: Response) => {
         status: "degraded",
         code: "database_unreachable",
         error: "Koneksi ke database bermasalah.",
-        service: "Axioma Backend",
+        service: "Axiova Backend",
         timestamp: new Date().toISOString(),
         uptime_sec: Math.floor(process.uptime()),
         database: {
@@ -2552,7 +2556,7 @@ const handleHealthCheck = async (req: Request, res: Response) => {
     return res.status(200).json({
       success: true,
       status: "ok",
-      service: "Axioma Backend",
+      service: "Axiova Backend",
       timestamp: new Date().toISOString(),
       uptime_sec: Math.floor(process.uptime()),
       database: {
@@ -2576,7 +2580,7 @@ const handleHealthCheck = async (req: Request, res: Response) => {
       status: "degraded",
       code: "health_check_failed",
       error: "Pemeriksaan kesehatan layanan gagal.",
-      service: "Axioma Backend",
+      service: "Axiova Backend",
       timestamp: new Date().toISOString(),
     });
   }
@@ -2586,7 +2590,7 @@ const handleHealthCheck = async (req: Request, res: Response) => {
 app.get("/", (_req: Request, res: Response) => {
   return res.status(200).json({
     status: "ok",
-    service: "Axioma API",
+    service: "Axiova API",
     env: IS_PRODUCTION ? "production" : "development",
   });
 });
@@ -2620,7 +2624,7 @@ async function handleAccountStatusAndQuota(req: Request, res: Response) {
     });
 
     res.setHeader(
-      "X-Axioma-Remaining-Tokens",
+       "X-Axiova-Remaining-Tokens",
       status.isUnlimited ? "unlimited" : String(status.tokens.remaining ?? 0)
     );
 
@@ -3879,7 +3883,7 @@ app.post(
       let mediaPreflight: PreflightUserQuotaState | null = null;
 
       if (userTier === "super_admin") {
-        res.setHeader("X-Axioma-Remaining-Tokens", "unlimited");
+        res.setHeader("X-Axiova-Remaining-Tokens", "unlimited");
       } else {
         const imgQuotaCheck = checkDailyMediaCountQuota({
           tier: userTier,
@@ -3905,7 +3909,7 @@ app.post(
             modelKey: "media",
             requiredTokens: MEDIA_TOKEN_COST,
           });
-          res.setHeader("X-Axioma-Remaining-Tokens", String(quotaCheck.remainingTokens));
+          res.setHeader("X-Axiova-Remaining-Tokens", String(quotaCheck.remainingTokens));
           if (!quotaCheck.allowed) {
             res.setHeader("Content-Type", "application/json; charset=utf-8");
             return res.status(429).json({
@@ -3932,7 +3936,7 @@ app.post(
             guestSessionId: user?.guestSessionId || user?.id,
             requiredTokens: MEDIA_TOKEN_COST,
           });
-          res.setHeader("X-Axioma-Remaining-Tokens", String(guestTokCheck.remaining));
+          res.setHeader("X-Axiova-Remaining-Tokens", String(guestTokCheck.remaining));
           if (!guestTokCheck.allowed) {
             res.setHeader("Content-Type", "application/json; charset=utf-8");
             return res.status(429).json({
@@ -4002,7 +4006,7 @@ app.post(
           source: "fixed_media",
           preflight: mediaPreflight,
         });
-        res.setHeader("X-Axioma-Remaining-Tokens", String(tokenSummary.remainingTokens));
+        res.setHeader("X-Axiova-Remaining-Tokens", String(tokenSummary.remainingTokens));
       } else if (userTier === "guest") {
         const promptEst = Math.min(MEDIA_TOKEN_COST, estimateTokenCountFromChars(prompt.length));
         const gOut = recordGuestTokenUsage({
@@ -4012,7 +4016,7 @@ app.post(
           completionTokens: Math.max(0, MEDIA_TOKEN_COST - promptEst),
           totalTokens: MEDIA_TOKEN_COST,
         });
-        res.setHeader("X-Axioma-Remaining-Tokens", String(gOut.remaining));
+        res.setHeader("X-Axiova-Remaining-Tokens", String(gOut.remaining));
       }
 
       res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -4107,7 +4111,7 @@ app.post(
 
       let mediaPreflight: PreflightUserQuotaState | null = null;
       if (userTier === "super_admin") {
-        res.setHeader("X-Axioma-Remaining-Tokens", "unlimited");
+        res.setHeader("X-Axiova-Remaining-Tokens", "unlimited");
       } else {
         const vidQuotaCheck = checkDailyMediaCountQuota({
           tier: userTier,
@@ -4133,7 +4137,7 @@ app.post(
             modelKey: "media",
             requiredTokens: MEDIA_TOKEN_COST,
           });
-          res.setHeader("X-Axioma-Remaining-Tokens", String(quotaCheck.remainingTokens));
+          res.setHeader("X-Axiova-Remaining-Tokens", String(quotaCheck.remainingTokens));
           if (!quotaCheck.allowed) {
             res.setHeader("Content-Type", "application/json; charset=utf-8");
             return res.status(429).json({
@@ -4233,7 +4237,7 @@ app.post(
           source: "fixed_media",
           preflight: mediaPreflight,
         });
-        res.setHeader("X-Axioma-Remaining-Tokens", String(tokenSummary.remainingTokens));
+        res.setHeader("X-Axiova-Remaining-Tokens", String(tokenSummary.remainingTokens));
       }
       const publicVideoUrl = resolvePublicBackendMediaUrl(req, result.videoUrl);
       res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -4753,7 +4757,7 @@ app.post(
   }
 );
 
-// 6b-7. Axioma Lens (2-Sided Critical Analysis): POST /api/chat/lens (and alias /api/chats/lens)
+// 6b-7. Axiova Lens (2-Sided Critical Analysis): POST /api/chat/lens (and alias /api/chats/lens)
 app.post(
   ["/api/chat/lens", "/api/chats/lens"],
   chatGeminiLimiter,
@@ -4768,7 +4772,7 @@ app.post(
       return res.status(400).json({
         success: false,
         code: "topic_required",
-        error: "Field 'topic' wajib diisi untuk analisis Axioma Lens.",
+        error: "Field 'topic' wajib diisi untuk analisis Axiova Lens.",
       });
     }
 
@@ -4847,7 +4851,7 @@ app.post(
       return res.status(502).json({
         success: false,
         code: "lens_failed",
-        error: "Gagal menganalisis topik dengan Axioma Lens. Silakan coba lagi.",
+        error: "Gagal menganalisis topik dengan Axiova Lens. Silakan coba lagi.",
       });
     }
   }
@@ -4997,7 +5001,7 @@ app.post(
   ["/api/chat/vision", "/api/chats/vision"],
   chatGeminiLimiter,
   express.json({ limit: "8mb" }),
-  axiomaRateLimiter("heavy"),
+  axiovaRateLimiter("heavy"),
   async (req: Request, res: Response) => {
     const requestId = randomUUID().slice(0, 8);
     const log = createLogger(requestId);
@@ -5073,7 +5077,7 @@ app.post(
         : `Gunakan kode bahasa: ${language}.`;
 
     const visionPrompt = [
-      "Kamu adalah Axioma Vision, asisten analisis visual presisi.",
+      "Kamu adalah Axiova Vision, asisten analisis visual presisi.",
       modePrompts[rawMode],
       langDirective,
       instruction ? `INSTRUKSI TAMBAHAN PENGGUNA: ${instruction}` : "",
@@ -5202,7 +5206,7 @@ app.post(
   ["/api/chat/analyze-pdf", "/api/chats/analyze-pdf"],
   chatGeminiLimiter,
   express.json({ limit: "12mb" }),
-  axiomaRateLimiter("heavy"),
+  axiovaRateLimiter("heavy"),
   async (req: Request, res: Response) => {
     const requestId = randomUUID().slice(0, 8);
     const log = createLogger(requestId);
@@ -5382,7 +5386,7 @@ app.post(
   ["/api/chat/roleplay/turn", "/api/chats/roleplay/turn"],
   chatGeminiLimiter,
   express.json({ limit: "256kb" }),
-  axiomaRateLimiter("chat"),
+  axiovaRateLimiter("chat"),
   async (req: Request, res: Response) => {
     const requestId = randomUUID().slice(0, 8);
     const log = createLogger(requestId);
@@ -5554,7 +5558,7 @@ app.post(
   ["/api/chat/roleplay/report", "/api/chats/roleplay/report"],
   chatGeminiLimiter,
   express.json({ limit: "256kb" }),
-  axiomaRateLimiter("chat"),
+  axiovaRateLimiter("chat"),
   async (req: Request, res: Response) => {
     const requestId = randomUUID().slice(0, 8);
     const log = createLogger(requestId);
@@ -5697,7 +5701,7 @@ app.post(
 app.post(
   "/api/chats/message",
   chatGeminiLimiter,
-  axiomaRateLimiter("chat"),
+  axiovaRateLimiter("chat"),
   async (req: Request<{}, {}, SendMessageRequest>, res: Response<ApiResponse<string>>) => {
     const requestId = randomUUID().slice(0, 8);
     const log = createLogger(requestId);
@@ -5917,7 +5921,7 @@ app.post(
           });
         }
       } else {
-        res.setHeader("X-Axioma-Remaining-Tokens", "unlimited");
+        res.setHeader("X-Axiova-Remaining-Tokens", "unlimited");
       }
 
       // 2b. Extract Cloudflare Turnstile token (verified in parallel with quota & chat history below) (#9)
@@ -6183,7 +6187,7 @@ app.post(
             modelKey: activeQuotaModelKey,
             requiredTokens,
           });
-          res.setHeader("X-Axioma-Remaining-Tokens", String(quotaCheck.remainingTokens));
+          res.setHeader("X-Axiova-Remaining-Tokens", String(quotaCheck.remainingTokens));
           if (!quotaCheck.allowed) {
             return sendQuotaExceededError({
               requiresAuth: false,
@@ -6257,7 +6261,7 @@ app.post(
           guestSessionId: user.guestSessionId || user.id,
           requiredTokens: 50,
         });
-        res.setHeader("X-Axioma-Remaining-Tokens", String(guestTokPre.remaining));
+        res.setHeader("X-Axiova-Remaining-Tokens", String(guestTokPre.remaining));
         if (!guestTokPre.allowed) {
           return sendQuotaExceededError({
             requiresAuth: true,
@@ -6656,7 +6660,11 @@ app.post(
 
       // Deterministic guardrail (anti salah kamar):
       // Infographics MUST ALWAYS go to `generate_infographic` and NEVER to Cloudflare FLUX (`generate_image`).
-      if (deterministicIntent === "infographic" && userContent) {
+      const routerPromptIndicatesInfographic =
+        routedMediaDecision?.mediaType === "image" &&
+        (INFOGRAPHIC_INTENT_REGEX.test(routedMediaDecision.mediaPrompt || "") ||
+          INFOGRAPHIC_INTENT_REGEX.test(routedMediaDecision.mediaTitle || ""));
+      if ((deterministicIntent === "infographic" || routerPromptIndicatesInfographic) && userContent) {
         const detectedLang =
           routedMediaDecision?.detectedLanguage || detectHeuristicLanguageCode(userContent);
         const cleanTitle =
@@ -6715,7 +6723,7 @@ app.post(
           requiredTokens: MEDIA_TOKEN_COST,
         });
         if (!res.headersSent) {
-          res.setHeader("X-Axioma-Remaining-Tokens", String(mediaQuotaCheck.remainingTokens));
+          res.setHeader("X-Axiova-Remaining-Tokens", String(mediaQuotaCheck.remainingTokens));
         }
         if (!mediaQuotaCheck.allowed) {
           return sendQuotaExceededError({
@@ -7245,7 +7253,7 @@ app.post(
           }
         } catch (infErr: any) {
           const classified = classifyAndLogGeminiMediaError(infErr, "image", getActiveImageModelName());
-          logAxiomaFatal({
+          logAxiovaFatal({
             feature: "infographic_direct",
             provider: "gemini",
             model: modelUsed,
@@ -7272,7 +7280,7 @@ app.post(
       } else {
         try {
           const voiceInstruction = req.body?.voice_mode
-            ? "MODE PERCAKAPAN SUARA (VOICE MODE): Anda sedang berbicara secara lisan langsung dengan pengguna dalam percakapan suara dua arah. Jawab dengan gaya bahasa lisan yang natural sesuai ATURAN BAHASA dan ATURAN GAYA BICARA (TONE) yang berlaku, hangat, langsung ke inti, dan ringkas (2–4 kalimat per giliran). DILARANG KERAS menggunakan format markdown (seperti *, **, #, `), poin angka/bullet, emotikon berlebihan, blok kode panjang, URL, atau tabel, karena jawaban ini akan langsung disuarakan dengan Text-To-Speech."
+            ? "MODE PERCAKAPAN SUARA (VOICE MODE — AXIOVA): Nama resmi Anda adalah Axiova. Anda sedang berbicara secara lisan langsung dengan pengguna dalam percakapan suara dua arah. Jawab dengan gaya bahasa lisan yang natural sesuai ATURAN BAHASA dan ATURAN GAYA BICARA (TONE) yang berlaku, hangat, langsung ke inti, dan ringkas (2–4 kalimat per giliran). DILARANG KERAS menggunakan format markdown (seperti *, **, #, `), poin angka/bullet, emotikon berlebihan, blok kode panjang, URL, atau tabel, karena jawaban ini akan langsung disuarakan dengan Text-To-Speech."
             : undefined;
           const priorMediaHint =
             priorMediaCtx && !hasAttachment && !req.body?.voice_mode
@@ -7330,10 +7338,15 @@ app.post(
 
           // Auto-trigger via Gemini Function Calling (`generate_image`, `generate_infographic`, or `generate_video`)
           if (result.mediaToolCall) {
-            // Deterministic anti-misrouting guardrail: if user asked for an infographic, NEVER route to FLUX `generate_image`
+            // Deterministic anti-misrouting guardrail: if user or tool prompt asks for an infographic/diagram/pathway, NEVER route to FLUX `generate_image`
+            const rawToolPromptForCheck =
+              typeof result.mediaToolCall.args?.prompt === "string"
+                ? result.mediaToolCall.args.prompt
+                : "";
             const effectiveToolName =
               result.mediaToolCall.name === "generate_image" &&
-              resolveRequestIntent(userContent) === "infographic"
+              (resolveRequestIntent(userContent) === "infographic" ||
+                INFOGRAPHIC_INTENT_REGEX.test(rawToolPromptForCheck))
                 ? "generate_infographic"
                 : result.mediaToolCall.name;
             const toolArgs = result.mediaToolCall.args || {};
@@ -7510,7 +7523,7 @@ app.post(
                   "image",
                   getActiveImageModelName()
                 );
-                logAxiomaFatal({
+                logAxiovaFatal({
                   feature: "infographic_tool",
                   provider: "gemini",
                   model: modelUsed,
@@ -7772,7 +7785,7 @@ app.post(
           });
         }
         if (!sseStarted && !res.headersSent) {
-          res.setHeader("X-Axioma-Remaining-Tokens", String(tokenQuotaSummary.remainingTokens));
+          res.setHeader("X-Axiova-Remaining-Tokens", String(tokenQuotaSummary.remainingTokens));
         }
       } else if (userTier === "guest") {
         if (usedDirectMedia) {
@@ -7807,7 +7820,7 @@ app.post(
           guestRemainingAfter = gSummary.remaining;
         }
         if (!sseStarted && !res.headersSent && guestRemainingAfter !== undefined) {
-          res.setHeader("X-Axioma-Remaining-Tokens", String(guestRemainingAfter));
+          res.setHeader("X-Axiova-Remaining-Tokens", String(guestRemainingAfter));
         }
       }
 
@@ -8999,6 +9012,6 @@ if (process.env.NODE_ENV !== "test") {
   }, 30000).unref();
 
   app.listen(PORT, () => {
-    console.log(`[Axioma Backend] Server listening on port ${PORT}`);
+    console.log(`[Axiova Backend] Server listening on port ${PORT}`);
   });
 }

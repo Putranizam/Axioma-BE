@@ -25,7 +25,7 @@ async function runTests() {
     createdChatIds.add(chatIdB);
     let createdMessageIdA = "";
 
-  console.log("=== Axioma Backend Comprehensive Verification Suite ===");
+  console.log("=== Axiova Backend Comprehensive Verification Suite ===");
   console.log(`User A: ${userA}`);
   console.log(`User B: ${userB}`);
   console.log(`Chat A: ${chatIdA}`);
@@ -107,9 +107,9 @@ async function runTests() {
   console.log("  PASS: POST /api/chats/message with body.user_id only (no header) -> 401");
 
   // ---------------------------------------------------------------------------
-  // 2. ID BENAR (User A membuat chat dgn Axioma Pro + "jawab singkat" #13, membaca, feedback, rename)
+  // 2. ID BENAR (User A membuat chat dgn Axiova Pro + "jawab singkat" #13, membaca, feedback, rename)
   // ---------------------------------------------------------------------------
-  console.log("\n[2] Testing requests WITH VALID owner X-User-Id (User A) + Axioma Pro brevity (#1, #13)...");
+  console.log("\n[2] Testing requests WITH VALID owner X-User-Id (User A) + Axiova Pro brevity (#1, #13)...");
 
   const tStartMsg = Date.now();
   const createRes = await fetch(`${BACKEND_URL}/api/chats/message`, {
@@ -121,7 +121,7 @@ async function runTests() {
     body: JSON.stringify({
       chat_id: chatIdA,
       content: "Jawab singkat 1 baris saja tanpa heading: sebutkan 3 warna primer.",
-      agent_id: "axioma-pro",
+      agent_id: "axiova-pro",
       stream: false,
     }),
   });
@@ -136,7 +136,7 @@ async function runTests() {
   assert.ok(createJson.message_id, "Expected message_id in response");
   createdMessageIdA = createJson.message_id;
   console.log(
-    `  PASS: POST /api/chats/message (User A, Axioma Pro) -> 200 in ${createElapsed}ms | reply="${String(
+    `  PASS: POST /api/chats/message (User A, Axiova Pro) -> 200 in ${createElapsed}ms | reply="${String(
       createJson.data
     )
       .replace(/\s+/g, " ")
@@ -153,7 +153,7 @@ async function runTests() {
     body: JSON.stringify({
       chat_id: chatIdB,
       content: "Jawab singkat 1 angka: 2 + 2 berapa?",
-      agent_id: "axioma-omni",
+      agent_id: "axiova-omni",
       stream: false,
     }),
   });
@@ -167,8 +167,8 @@ async function runTests() {
   const getMsgsAJson: any = await getMsgsA.json();
   assert.equal(getMsgsA.status, 200);
   const aiMsgRow = (getMsgsAJson.data || []).find((m: any) => m.role === "ai");
-  assert.equal(aiMsgRow?.agent_id, "axioma-pro");
-  assert.equal(aiMsgRow?.agent_name, "Axioma Pro");
+  assert.equal(aiMsgRow?.agent_id, "axiova-pro");
+  assert.equal(aiMsgRow?.agent_name, "Axiova Pro");
   console.log("  PASS: GET /api/chats/:id/messages (User A) -> 200 with agent_id/agent_name");
 
   // User A renames their own chat

@@ -400,7 +400,7 @@ export interface IntelligenceInstructionParams {
 
 /**
  * Composes a single unified, token-efficient systemInstruction combining:
- * - Axioma identity + strict Auto-Language Mirroring & tone (promptBuilder)
+ * - Axiova identity + strict Auto-Language Mirroring & tone (promptBuilder)
  * - Smart Response Strategy (from DetectedIntent)
  * - Answer Style & Thinking Mode
  * - Context & Checkpoint Injection (when provided)
@@ -437,7 +437,7 @@ export function buildIntelligenceInstruction(
   const baseInstruction = buildSystemInstruction(requestedLanguage, safeTone);
 
   const blocks: string[] = [
-    `Kamu adalah Axioma, asisten AI cerdas, adaptif, dan presisi tinggi.
+    `Kamu adalah Axiova (https://axiova.my.id), asisten AI cerdas, adaptif, dan presisi tinggi. Selalu gunakan nama resmi Axiova saat memperkenalkan diri (jangan pernah menggunakan nama lama meskipun terdapat di riwayat pesan lama).
 
 ## HIERARKI ATURAN (WAJIB DIPATUHI BERURUTAN)
 1. KEPATUHAN MUTLAK PADA USER: Maksud eksplisit, topik, bahasa, format output (tabel, daftar, kode, paragraf, JSON), panjang jawaban, dan batasan dari user SELALU mengalahkan gaya default kamu. Jika user meminta "3 poin tanpa pembukaan", jawab tepat 3 poin tanpa satu kata pun di luar itu.
@@ -459,7 +459,7 @@ export function buildIntelligenceInstruction(
     `MODE BERPIKIR (${safeThinkingMode}): ${THINKING_MODE_INSTRUCTIONS[safeThinkingMode]}`,
   ];
 
-  // 00. Axioma Requirement Lock (Strict pinned rules — highest operational constraint)
+  // 00. Axiova Requirement Lock (Strict pinned rules — highest operational constraint)
   if (cleanRequirementLock.length > 0) {
     const lockedLines = cleanRequirementLock
       .map((rule, idx) => `${idx + 1}. ${rule}`)
@@ -469,7 +469,7 @@ export function buildIntelligenceInstruction(
     );
   }
 
-  // 0. Axioma Adaptive Depth (automatic unless user explicitly forces 'ringkas' or 'detail')
+  // 0. Axiova Adaptive Depth (automatic unless user explicitly forces 'ringkas' or 'detail')
   if (safeAnswerStyle !== "ringkas" && safeAnswerStyle !== "detail") {
     blocks.push(`KEDALAMAN ADAPTIF: ${ADAPTIVE_DEPTH_INSTRUCTION}`);
   }
@@ -605,7 +605,7 @@ export function buildCheckpointPrompt(
     .map((m) => {
       const speaker =
         m.role === "assistant" || m.role === "ai" || m.role === "model"
-          ? "Axioma"
+          ? "Axiova"
           : "Pengguna";
       const text = String(m.content || "").trim().slice(0, 1200);
       return `${speaker}: ${text}`;
@@ -696,7 +696,7 @@ export function buildDecisionExtractionPrompt(
     .map((m) => {
       const speaker =
         m.role === "assistant" || m.role === "ai" || m.role === "model"
-          ? "Axioma"
+          ? "Axiova"
           : "Pengguna";
       const text = String(m.content || "").trim().slice(0, 1200);
       return `${speaker}: ${text}`;
@@ -781,7 +781,7 @@ export function buildPromptEnhancementPrompt(
       : `Gunakan kode bahasa target: ${safeLanguage} (natural dan sesuai draf pengguna).`;
 
   return [
-    "Kamu adalah editor prompt ahli untuk Axioma.",
+    "Kamu adalah editor prompt ahli untuk Axiova.",
     "Rapikan draf pertanyaan pengguna yang masih singkat atau acak menjadi 1 prompt yang jelas, spesifik, terstruktur, dan langsung siap dikirim ke asisten AI.",
     "ATURAN KETAT:",
     "1. JANGAN mengubah maksud asli pengguna dan JANGAN menambahkan asumsi fakta yang tidak ada di draf.",

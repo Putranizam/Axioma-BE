@@ -20,7 +20,7 @@ async function seedSuperAdmin(): Promise<void> {
     process.exit(1);
   }
 
-  const email = (process.env.SUPER_ADMIN_EMAIL || "axiomamyid@gmail.com").trim();
+  const email = (process.env.SUPER_ADMIN_EMAIL || "axiovamyid@gmail.com").trim();
   const password = process.env.SUPER_ADMIN_PASSWORD;
 
   if (!password || !password.trim()) {

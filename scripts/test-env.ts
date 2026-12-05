@@ -78,8 +78,8 @@ export function initTestEnv(scriptName = "Test Suite"): TestEnvConfig {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  console.log(`[Axioma TestEnv] Initialized for ${scriptName}`);
-  console.log(`[Axioma TestEnv] Target Supabase URL: ${effectiveUrl} (isolated test project: ${isCustomTestProject ? "YES" : "NO (local/dev)"})`);
+  console.log(`[Axiova TestEnv] Initialized for ${scriptName}`);
+  console.log(`[Axiova TestEnv] Target Supabase URL: ${effectiveUrl} (isolated test project: ${isCustomTestProject ? "YES" : "NO (local/dev)"})`);
 
   return {
     supabaseUrl: effectiveUrl,
@@ -89,7 +89,7 @@ export function initTestEnv(scriptName = "Test Suite"): TestEnvConfig {
   };
 }
 
-export const defaultTestEnv = initTestEnv("Axioma Test Suite");
+export const defaultTestEnv = initTestEnv("Axiova Test Suite");
 export const supabaseAdmin = defaultTestEnv.supabaseAdmin;
 export const supabaseUrl = defaultTestEnv.supabaseUrl;
 export const supabaseKey = defaultTestEnv.supabaseKey;

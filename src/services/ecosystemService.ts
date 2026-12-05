@@ -160,7 +160,7 @@ export function buildPdfAnalysisPrompt(params: {
   };
 
   return [
-    "Kamu adalah Axioma Document Analyst, asisten bedah dokumen PDF yang presisi dan jujur.",
+    "Kamu adalah Axiova Document Analyst, asisten bedah dokumen PDF yang presisi dan jujur.",
     docLabel,
     "",
     modeDirectives[params.mode],
@@ -237,7 +237,7 @@ export function buildRoleplayTurnSystemInstruction(params: {
 }): string {
   const langRule = describeLanguage(params.language);
   return [
-    "MODUS SIMULASI ROLEPLAY AXIOMA (IN-CHARACTER 100%).",
+    "MODUS SIMULASI ROLEPLAY AXIOVA (IN-CHARACTER 100%).",
     PERSONA_PROMPTS[params.persona],
     "",
     `SKENARIO LATIHAN: ${params.scenario.trim().slice(0, 1000)}`,
@@ -262,7 +262,7 @@ export function buildRoleplayReportPrompt(params: {
     .join("\n");
 
   return [
-    "Kamu adalah Coach Komunikasi & Evaluator Profesional di Axioma.",
+    "Kamu adalah Coach Komunikasi & Evaluator Profesional di Axiova.",
     "Evaluasi performa 'Peserta' berdasarkan transkrip simulasi roleplay berikut secara objektif, jujur, konstruktif, dan spesifik.",
     "",
     `PERSONA LAWAN: ${params.persona}`,

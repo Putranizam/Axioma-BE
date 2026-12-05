@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction, RequestHandler } from "express";
 
-export type AxiomaRateLimitTier = "chat" | "heavy";
+export type AxiovaRateLimitTier = "chat" | "heavy";
 
 interface BurstBucket {
   count: number;
@@ -135,7 +135,7 @@ const FRIENDLY_RATE_LIMIT_MESSAGE =
   "Kuota pemakaian sementara tercapai. Coba lagi beberapa saat lagi atau besok.";
 
 /**
- * Lightweight in-memory per-minute burst + daily quota middleware for Axioma Beta.
+ * Lightweight in-memory per-minute burst + daily quota middleware for Axiova Beta.
  *
  * Tiers:
  * - "chat": 15 req/min (RATE_LIMIT_PER_MIN) & 60 req/day (DAILY_CHAT_LIMIT)
@@ -143,10 +143,10 @@ const FRIENDLY_RATE_LIMIT_MESSAGE =
  *
  * Bypassed automatically when NODE_ENV === "development" AND ENABLE_DEV_RATE_LIMIT !== "true".
  */
-export function axiomaRateLimiter(tier: AxiomaRateLimitTier = "chat"): RequestHandler {
+export function axiovaRateLimiter(tier: AxiovaRateLimitTier = "chat"): RequestHandler {
   return (req: Request, res: Response, next: NextFunction) => {
     // 100% bypass for server-verified Super Admin sessions
-    if ((req as any).axiomaIsSuperAdmin === true) {
+    if ((req as any).axiovaIsSuperAdmin === true) {
       return next();
     }
 
@@ -225,7 +225,7 @@ export function axiomaRateLimiter(tier: AxiomaRateLimitTier = "chat"): RequestHa
 /**
  * Helper for automated tests to clear in-memory rate-limit counters.
  */
-export function resetAxiomaRateLimitStore(): void {
+export function resetAxiovaRateLimitStore(): void {
   burstBuckets.clear();
   dailyChatBuckets.clear();
   dailyHeavyBuckets.clear();

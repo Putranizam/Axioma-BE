@@ -1,6 +1,6 @@
 /**
  * Centralized Google Gen AI (`@google/genai`) Configuration, Model Chains,
- * Dynamic Thinking Budget, & Fallback Execution Engine for Axioma.
+ * Dynamic Thinking Budget, & Fallback Execution Engine for Axiova.
  *
  * - Strictly uses official production Gemini model IDs (zero fictional model names).
  * - Compatible with both `AQ.` and `AIza` Google AI Studio / Express Mode auth keys via `x-goog-api-key`.
@@ -65,14 +65,14 @@ export const PERMISSIVE_SAFETY_SETTINGS: SafetySetting[] = [
 /**
  * Structured fatal error logger so Render/server logs always surface root causes clearly.
  */
-export function logAxiomaFatal(params: {
+export function logAxiovaFatal(params: {
   feature: string;
   provider: string;
   model?: string;
   status?: number | string;
   message: unknown;
 }): void {
-  console.error("[AXIOMA_FATAL]", {
+  console.error("[AXIOVA_FATAL]", {
     feature: params.feature,
     provider: params.provider,
     model: params.model || "unknown",
@@ -297,7 +297,7 @@ export const MODEL_CHAIN: string[] = getModelChain();
  * Computes the dynamic `thinkingConfig` for the active Gemini model:
  * - `0` ONLY for Flash models in `quick` (or utility) mode.
  * - `4096` for `deep` mode.
- * - `8192` for `critical` mode or `axioma-architect`.
+ * - `8192` for `critical` mode or `axiova-architect`.
  * - NEVER sends `thinkingBudget: 0` to Pro models (uses `-1` automatic when in `quick` mode).
  * - Any model that rejects `thinkingConfig` with HTTP 400 is auto-retried without it (`isThinkingConfig400Error`).
  */
@@ -325,7 +325,8 @@ export function resolveThinkingConfig(
   const mode = String(options?.thinkingMode || "quick").trim().toLowerCase();
   const agent = String(options?.agentId || "").trim().toLowerCase();
 
-  if (mode === "critical" || agent === "axioma-architect") {
+  const normalizedAgent = agent.replace(/^axio[a-z]+-/, "axiova-");
+  if (mode === "critical" || normalizedAgent === "axiova-architect") {
     return isLiteModel ? undefined : { thinkingBudget: 8192 };
   }
 

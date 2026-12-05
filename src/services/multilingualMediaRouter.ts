@@ -24,8 +24,8 @@ export type DeterministicRequestIntent = "infographic" | "video" | "image" | "te
 const RAW_CODE_OR_TEXT_REQUEST_REGEX =
   /\b(kode\s+(html|svg|mermaid|react|css|js|javascript|typescript|python)|html\s+code|svg\s+code|mermaid|react\s+component|tulis(kan)?\s+(kode|script|skrip|naskah|artikel|esai|cerita|puisi|tabel|prompt)|buatkan\s+(kode|script|skrip|naskah|artikel|tabel|daftar|list|ringkasan\s+teks)|jelaskan|terjemahkan|translate|analisis\s+teks|tanpa\s+gambar)\b/i;
 
-const INFOGRAPHIC_INTENT_REGEX =
-  /\b(infografis|infographic|poster\s+edukasi|bagan|diagram|flowchart|flow\s*chart|mind\s?map|peta\s+konsep|ringkasan\s+visual|tabel\s+visual)\b/i;
+export const INFOGRAPHIC_INTENT_REGEX =
+  /\b(infografis|infographic|poster\s+(edukasi|ilmiah|sains|medis|kesehatan|biologi|kimia|fisika|sejarah|matematika|ekonomi|pembelajaran|belajar|materi|tentang|mengenai)|bagan|diagram|flowchart|flow\s*chart|mind\s?map|peta\s+(konsep|pikiran|jalan)|ringkasan\s+visual|tabel\s+visual|comparison\s+chart|cheat\s*sheet|skema|pathway|jalur\s+(metabolisme|biokimia|sinyal|reaksi|proses)|siklus\s+(biokimia|krebs|urea|sel|hidup|air|karbon|nitrogen|menstruasi)|metabolisme|timeline|lini\s+masa|roadmap|hierarki|grafik|visualisasi\s+(data|proses|alur|konsep|materi|sistem|siklus|metabolisme))\b/i;
 
 const VIDEO_INTENT_REGEX =
   /\b(buat(kan|in)?|bikin(in)?|render|generate|create|make|hasilkan)\s+(sebuah\s+|satu\s+)?(video|vidio|klip|clip|animasi|animation|footage)\b|\b(video|vidio|animasi)\s+(tentang|mengenai|berdurasi|\d+\s*(detik|menit|sec|min))\b/i;
@@ -510,7 +510,7 @@ function safeParseRouterJson(rawText: string): Record<string, unknown> | null {
   return null;
 }
 
-const UNIFIED_ROUTER_SYSTEM_PROMPT = `You are Axioma's Unified Multilingual Media Router & Strict Visual Prompt Rewriter.
+const UNIFIED_ROUTER_SYSTEM_PROMPT = `You are Axiova's Unified Multilingual Media Router & Strict Visual Prompt Rewriter.
 Analyze the user's LATEST message together with the recent conversation history and previous media metadata (\`lastMediaPrompt\`, \`lastMediaType\`), then return ONLY a single valid JSON object with this exact schema:
 {
   "detectedLanguage": "string (BCP-47 or short code of the user's latest message, e.g. id, en, jv, su, ja, ko, ar, zh, es, mixed)",
@@ -532,9 +532,9 @@ MANDATORY SUBJECT COMPLETENESS VALIDATION (HIGHEST PRIORITY — OVERRIDES \`forc
 
 CLASSIFICATION RULES FOR \`mediaType\` (WHEN A CONCRETE SUBJECT OR REVISION EXISTS):
 1. If \`forcedMediaType\` is explicitly provided ("video") AND a concrete visual subject or revision exists, set \`mediaType\` to \`"video"\`.
-2. \`"infographic"\`: When \`forcedMediaType !== "video"\` AND the user asks for an infographic, infografis, diagram, bagan, flowchart, alur proses, mindmap, skema, tabel visual, comparison chart, atau poster edukasi berteks padat (termasuk siklus biokimia, arsitektur sistem, atau ringkasan materi berpoin). Set \`infographicLayout\` to \`"flowchart"\`, \`"comparison"\`, \`"landscape"\`, or \`"vertical"\` (default). Keep \`mediaPrompt\` rich with the exact topic and key scientific/educational points in \`detectedLanguage\`.
+2. \`"infographic"\`: HIGHEST PRIORITY over \`"image"\` (EVEN IF the user writes "gambar", "poster", or \`forcedMediaType === "image"\`) whenever \`forcedMediaType !== "video"\` AND the user asks for an infographic, infografis, diagram, bagan, flowchart, alur proses, mindmap, skema, pathway, metabolisme, siklus biokimia/ilmiah, anatomi berlabel, timeline, roadmap, tabel visual, comparison chart, atau poster edukasi/ilmiah berteks padat. Set \`infographicLayout\` to \`"flowchart"\`, \`"comparison"\`, \`"landscape"\`, or \`"vertical"\` (default). Keep \`mediaPrompt\` rich with the exact topic and key scientific/educational points in \`detectedLanguage\`.
 3. \`"video"\`: ONLY when the user explicitly asks for a video, clip, moving animation, footage, OR asks to animate / turn the previous image into a moving video, OR modifies an existing video (\`lastMediaType === "video"\`).
-4. \`"image"\`: When the user asks for a photo, artistic illustration, character, symbol logo, or wallpaper with a clear subject (WITHOUT dense educational text/paragraphs), OR asks to edit/revise/modify the previous image (\`lastMediaType === "image"\`). Never ask for dense paragraphs or tiny text in \`mediaPrompt\`.
+4. \`"image"\`: ONLY when the user asks for a photo, artistic illustration, character, symbol logo, or wallpaper with a clear visual scene WITHOUT dense educational text, labels, charts, or diagrams, OR asks to edit/revise/modify the previous image (\`lastMediaType === "image"\`). Never ask for dense paragraphs, scientific labels, or text charts in \`mediaPrompt\`.
 5. \`"none"\` (with \`"needsClarification": false\` and \`"assistantReply": ""\`): Normal text conversation, coding, Q&A, tutorials ("how to draw..."), asking for written prompt ideas, or switching away from previous media to ask an unrelated text question.
 
 STRICT RULES FOR \`mediaTitle\` (WHEN \`mediaType\` IS "image" OR "video"):
@@ -594,7 +594,7 @@ export async function runUnifiedMultilingualMediaRouter(
       searchKeywords: "",
       assistantReply: buildSubjectClarificationReply(heuristicLang, subjectlessKind),
     };
-    console.log("[AxiomaMedia]", {
+    console.log("[AxiovaMedia]", {
       detectedLanguage: clarificationResult.detectedLanguage,
       mediaType: clarificationResult.mediaType,
       needsClarification: true,
@@ -656,7 +656,7 @@ export async function runUnifiedMultilingualMediaRouter(
       parsedJson = safeParseRouterJson(result);
     } catch (err: any) {
       console.warn(
-        "[AxiomaMedia] Gemini router call failed, checking fallback provider:",
+        "[AxiovaMedia] Gemini router call failed, checking fallback provider:",
         err?.message || err
       );
     }
@@ -675,7 +675,7 @@ export async function runUnifiedMultilingualMediaRouter(
       clearTimeout(timer);
       parsedJson = safeParseRouterJson(fb.text || "");
     } catch (fbErr: any) {
-      console.warn("[AxiomaMedia] Fallback provider router failed:", fbErr?.message || fbErr);
+      console.warn("[AxiovaMedia] Fallback provider router failed:", fbErr?.message || fbErr);
     }
   }
 
@@ -729,7 +729,7 @@ export async function runUnifiedMultilingualMediaRouter(
       searchKeywords: "",
       assistantReply: clarifyReply,
     };
-    console.log("[AxiomaMedia]", {
+    console.log("[AxiovaMedia]", {
       detectedLanguage: noneResult.detectedLanguage,
       mediaType: noneResult.mediaType,
       needsClarification: Boolean(noneResult.needsClarification),
@@ -769,7 +769,7 @@ export async function runUnifiedMultilingualMediaRouter(
         mediaType === "video" ? "video" : "image"
       ),
     };
-    console.log("[AxiomaMedia]", {
+    console.log("[AxiovaMedia]", {
       detectedLanguage: safeClarify.detectedLanguage,
       mediaType: safeClarify.mediaType,
       needsClarification: true,
@@ -820,7 +820,7 @@ export async function runUnifiedMultilingualMediaRouter(
     ...(infographicLayout ? { infographicLayout } : {}),
   };
 
-  console.log("[AxiomaMedia]", {
+  console.log("[AxiovaMedia]", {
     detectedLanguage: finalResult.detectedLanguage,
     mediaType: finalResult.mediaType,
     mediaTitle: finalResult.mediaTitle,

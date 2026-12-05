@@ -1,7 +1,7 @@
 {
   "name": "backend",
   "version": "1.0.0",
-  "description": "Axioma AI SaaS Express & TypeScript Backend",
+  "description": "Axiova AI SaaS Express & TypeScript Backend",
   "main": "dist/index.js",
   "scripts": {
     "dev": "tsx watch src/index.ts",

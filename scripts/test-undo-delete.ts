@@ -27,7 +27,7 @@ async function runTests() {
     createdChatIds.add(chatId2);
     createdChatIds.add(chatId3);
 
-    console.log("=== Axioma Undo Delete Chat & Navigation Integrity Test ===");
+    console.log("=== Axiova Undo Delete Chat & Navigation Integrity Test ===");
     console.log(`User ID: ${userId}`);
     console.log(`Test Chats: ${chatId1}, ${chatId2}, ${chatId3}`);
 

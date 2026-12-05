@@ -11,7 +11,7 @@ import {
   getFastModelChain,
   getGeminiApiKey,
   getGoogleGenAIClient,
-  logAxiomaFatal,
+  logAxiovaFatal,
   sanitizeGeminiErrorMessage,
   withGeminiFallback,
 } from "./geminiModels";
@@ -221,7 +221,7 @@ export function normalizeVideoAspectRatio(
 export const GENERATE_IMAGE_DECLARATION: FunctionDeclaration = {
   name: "generate_image",
   description:
-    "Generate a new visual image, photo, illustration, character, symbol logo, or wallpaper using Axioma's raster image engine. ONLY call this tool when the user explicitly wants an artistic illustration, photo, character, symbol logo, or wallpaper (NEVER call when the user asks for text, scripts, tutorials, or code, and NEVER ask for dense paragraphs or tiny scientific labels inside the image). For infographics, diagrams, charts, flowcharts, mindmaps, visual tables, or text-heavy educational posters, ALWAYS call `generate_infographic` instead.",
+    "Generate a new visual image, photo, illustration, character, symbol logo, or wallpaper using Axiova's raster image engine. ONLY call this tool when the user explicitly wants an artistic illustration, photo, character, symbol logo, or wallpaper (NEVER call when the user asks for text, scripts, tutorials, or code, and NEVER ask for dense paragraphs or tiny scientific labels inside the image). For infographics, diagrams, charts, flowcharts, mindmaps, visual tables, or text-heavy educational posters, ALWAYS call `generate_infographic` instead.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -291,7 +291,7 @@ export const GENERATE_INFOGRAPHIC_DECLARATION: FunctionDeclaration = {
 export const GENERATE_VIDEO_DECLARATION: FunctionDeclaration = {
   name: "generate_video",
   description:
-    "Render a new short cinematic MP4 video clip or animation using Axioma's video engine. ONLY call this tool when the user genuinely asks to create, render, or animate a video/clip AND specifies a concrete visual scene. NEVER call this tool when the user asks for video scripts, text storyboards, code, or ideas, and NEVER call it if no scene is specified.",
+    "Render a new short cinematic MP4 video clip or animation using Axiova's video engine. ONLY call this tool when the user genuinely asks to create, render, or animate a video/clip AND specifies a concrete visual scene. NEVER call this tool when the user asks for video scripts, text storyboards, code, or ideas, and NEVER call it if no scene is specified.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -591,7 +591,7 @@ interface TempProxyVideoEntry {
 const MAX_TEMP_VIDEOS = 20;
 const TEMP_VIDEO_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const tempVideoProxyMap = new Map<string, TempProxyVideoEntry>();
-const TEMP_VIDEO_DIR = path.join(os.tmpdir(), "axioma-gemini-videos");
+const TEMP_VIDEO_DIR = path.join(os.tmpdir(), "axiova-gemini-videos");
 
 function cleanupExpiredTempVideos(): void {
   const now = Date.now();
@@ -1298,7 +1298,7 @@ export async function generateImageWithCloudflare(
   const resolvedRatio = normalizeImageAspectRatio(aspectRatio, cleanPrompt);
 
   if (!accountId || !apiToken) {
-    logAxiomaFatal({
+    logAxiovaFatal({
       feature: "image_generation",
       provider: "cloudflare",
       model: modelChain[0],
@@ -1527,7 +1527,7 @@ export async function generateImageWithCloudflare(
     }
   }
 
-  logAxiomaFatal({
+  logAxiovaFatal({
     feature: "image_generation",
     provider: "cloudflare",
     model: lastModel,
@@ -1978,7 +1978,7 @@ export async function generateVideoWithSlideshow(
   const sceneCount = computeSlideshowSceneCount(targetDuration);
   const signal = options?.signal;
   const startedAt = Date.now();
-  const tempJobDir = path.join(os.tmpdir(), `axioma-slideshow-${Date.now()}-${randomUUID()}`);
+  const tempJobDir = path.join(os.tmpdir(), `axiova-slideshow-${Date.now()}-${randomUUID()}`);
   const hasCloudflareCreds = Boolean(
     (process.env.CLOUDFLARE_ACCOUNT_ID || "").trim() &&
       (process.env.CLOUDFLARE_API_TOKEN || "").trim()
@@ -2591,7 +2591,7 @@ export async function generateInfographicWithGemini(params: {
     '    { "icon": "info | alert | heart | shield | check | chart | bulb | clock", "heading": "max 40 chars", "points": ["concrete fact max 88 chars", "...", "..."] }',
     "  ],",
     '  "takeaway": "string (actionable closing insight about the topic, max 150 chars)",',
-    '  "footerNote": "Disusun oleh Axioma AI"',
+    '  "footerNote": "Disusun oleh Axiova AI"',
     "}",
     "",
     "STRICT CONTENT RULES:",
@@ -2736,7 +2736,7 @@ export async function generateInfographicWithGemini(params: {
     if (params.signal?.aborted) {
       throw classifyAndLogGeminiMediaError(err, "image", modelUsed);
     }
-    logAxiomaFatal({
+    logAxiovaFatal({
       feature: "infographic_generation",
       provider: "gemini",
       model: modelUsed,

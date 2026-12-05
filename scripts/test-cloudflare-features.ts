@@ -113,7 +113,7 @@ async function runCloudflareVerificationSuite() {
       },
       body: JSON.stringify({
         chat_id: sseChatId,
-        content: "Halo Axioma",
+        content: "Halo Axiova",
         stream: true,
       }),
     });

@@ -42,7 +42,7 @@ const IMAGE_INTENT_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * Lightweight, zero-LLM direct media intent detector for Axioma main chat.
+ * Lightweight, zero-LLM direct media intent detector for Axiova main chat.
  *
  * - Returns `null` when `hasAttachment === true` so PDF/image uploads always go to Vision/PDF analysis.
  * - Avoids false positives on theory, tutorials, or prompt-text requests.

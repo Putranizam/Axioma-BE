@@ -1,5 +1,5 @@
 /**
- * Deterministic Vector SVG Infographic Renderer for Axioma.
+ * Deterministic Vector SVG Infographic Renderer for Axiova.
  *
  * - Never asks an LLM to write raw `<svg>` tags or pixel coordinates.
  * - Accepts strictly validated `InfographicData` JSON, wraps all text deterministically,
@@ -491,7 +491,7 @@ export function normalizeInfographicData(
   const footerNote = clampString(
     obj.footerNote,
     70,
-    "Disusun oleh Axioma AI"
+    "Disusun oleh Axiova AI"
   );
 
   return {
@@ -897,7 +897,7 @@ export function renderInfographicSvg(rawData: InfographicData): string {
     `<text x="${PAD}" y="${curY + 28}" font-family="${FONT}" font-size="14" font-weight="600" fill="${p.textMuted}">${escapeXml(
       data.footerNote
     )}</text>`,
-    `<text x="${W - PAD}" y="${curY + 28}" text-anchor="end" font-family="${FONT}" font-size="13.5" font-weight="500" fill="${p.textMuted}">axioma.my.id</text>`
+    `<text x="${W - PAD}" y="${curY + 28}" text-anchor="end" font-family="${FONT}" font-size="13.5" font-weight="500" fill="${p.textMuted}">axiova.my.id</text>`
   );
 
   return [

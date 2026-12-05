@@ -33,7 +33,7 @@ export function getFastGeminiModel(): string {
 }
 
 /**
- * Axioma Model Router (Executed BEFORE AI generation):
+ * Axiova Model Router (Executed BEFORE AI generation):
  * - Pro / Architect agents, `deep` / `critical` thinking modes, `coding` / `analysis` intents, or regional dialects ->
  *   Pro chain: `[GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL || "gemini-3.8-flash", GEMINI_FLASH_LITE_MODEL?, ...GEMINI_FALLBACK_MODELS]`
  * - Omni / `quick` everyday tasks ->
@@ -48,7 +48,8 @@ export function selectModel(input: ModelSelectionInput): ModelSelectionResult {
   const proChain = getProModelChain();
   const omniChain = getOmniModelChain();
 
-  if (agent === "axioma-architect" || agent === "axioma-pro") {
+  const normalizedAgent = agent.replace(/^axio[a-z]+-/, "axiova-");
+  if (normalizedAgent === "axiova-architect" || normalizedAgent === "axiova-pro") {
     return {
       selectedModel: proChain[0],
       modelChain: proChain,
@@ -239,7 +240,7 @@ export interface RecoveryExecutionResult<T> {
 }
 
 /**
- * Axioma Error Recovery wrapper:
+ * Axiova Error Recovery wrapper:
  * 1. Runs `primaryFn` with a safe timeout (default 25s).
  * 2. On transient error (429 / 503 / timeout), retries once after 800ms.
  * 3. If still failing and `fallbackFn` is provided (with FALLBACK_API_KEY configured), switches to fallback.

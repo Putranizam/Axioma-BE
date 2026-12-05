@@ -1,5 +1,5 @@
 /**
- * Centralized Daily Token Quota & Plan Tier Configuration for Axioma Backend.
+ * Centralized Daily Token Quota & Plan Tier Configuration for Axiova Backend.
  * Adjust token limits, model weights, media costs, and tier metadata strictly from this file.
  */
 
@@ -177,7 +177,7 @@ export interface PlanTierDefinition {
 export const PLAN_TIERS: Readonly<Record<"free" | "pro" | "topup", PlanTierDefinition>> = {
   free: {
     id: "free",
-    name: "Axioma Gratis",
+    name: "Axiova Gratis",
     priceIdr: 0,
     priceLabel: "Rp0",
     billingCycle: "daily_reset",
@@ -191,7 +191,7 @@ export const PLAN_TIERS: Readonly<Record<"free" | "pro" | "topup", PlanTierDefin
   },
   pro: {
     id: "pro",
-    name: "Axioma Pro",
+    name: "Axiova Pro",
     priceIdr: 49_000,
     priceLabel: "Rp49.000/bulan",
     billingCycle: "monthly",

@@ -123,7 +123,7 @@ interface PersistedTokenQuotaFile {
 }
 
 const DATA_DIR = path.resolve(process.cwd(), ".data");
-const QUOTA_STORE_PATH = path.join(DATA_DIR, "axioma-quota.json");
+const QUOTA_STORE_PATH = path.join(DATA_DIR, "axiova-quota.json");
 const MAX_QUOTA_CACHE_ENTRIES = 5_000;
 const QUOTA_CACHE_CLEANUP_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
 const LOCAL_PERSIST_DEBOUNCE_MS = 2_000;
@@ -244,7 +244,7 @@ export function bindQuotaSupabaseClient(client: SupabaseClient | null): void {
 
   if (!client) {
     console.log(
-      "[QuotaService] Storage: Local JSON fallback (.data/axioma-quota.json) — Supabase client tidak tersedia"
+      "[QuotaService] Storage: Local JSON fallback (.data/axiova-quota.json) — Supabase client tidak tersedia"
     );
     return;
   }
@@ -263,7 +263,7 @@ export function bindQuotaSupabaseClient(client: SupabaseClient | null): void {
           supabaseQuotaTableAvailable = false;
           supabaseTokenColumnsAvailable = false;
           console.warn(
-            "[QuotaService] Storage: Local JSON fallback (.data/axioma-quota.json) — tabel public.user_daily_quotas belum dibuat di Supabase"
+            "[QuotaService] Storage: Local JSON fallback (.data/axiova-quota.json) — tabel public.user_daily_quotas belum dibuat di Supabase"
           );
           return;
         }
@@ -271,12 +271,12 @@ export function bindQuotaSupabaseClient(client: SupabaseClient | null): void {
           supabaseQuotaTableAvailable = true;
           supabaseTokenColumnsAvailable = false;
           console.warn(
-            "[QuotaService] Storage: Local JSON fallback (.data/axioma-quota.json) — kolom token belum tersedia di public.user_daily_quotas (jalankan migrations/008_token_quota_system.sql)"
+            "[QuotaService] Storage: Local JSON fallback (.data/axiova-quota.json) — kolom token belum tersedia di public.user_daily_quotas (jalankan migrations/008_token_quota_system.sql)"
           );
           return;
         }
         console.warn(
-          `[QuotaService] Storage: Local JSON fallback (.data/axioma-quota.json) — probe Supabase gagal: ${error.message}`
+          `[QuotaService] Storage: Local JSON fallback (.data/axiova-quota.json) — probe Supabase gagal: ${error.message}`
         );
         return;
       }
@@ -286,7 +286,7 @@ export function bindQuotaSupabaseClient(client: SupabaseClient | null): void {
       console.log("[QuotaService] Storage: Supabase token quota (public.user_daily_quotas)");
     } catch (err: any) {
       console.warn(
-        `[QuotaService] Storage: Local JSON fallback (.data/axioma-quota.json) — ${err?.message || err}`
+        `[QuotaService] Storage: Local JSON fallback (.data/axiova-quota.json) — ${err?.message || err}`
       );
     }
   })();
@@ -1138,7 +1138,7 @@ export async function adminUpdateUserQuota(
 }
 
 /**
- * Activates Axioma Pro subscription for `durationDays` (default 30 days).
+ * Activates Axiova Pro subscription for `durationDays` (default 30 days).
  */
 export async function activateProSubscription(
   userId: string,

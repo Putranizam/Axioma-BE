@@ -200,8 +200,8 @@ async function main() {
     for (const msg of msgsCheck.data || []) {
       if ((msg.role === "assistant" || msg.role === "ai") && (!msg.agent_id || !msg.agent_name)) {
         const rawMeta = agentsMap[msg.id];
-        const agentId = rawMeta?.agent_id || rawMeta?.agentId || "axioma-pro";
-        const agentName = rawMeta?.agent_name || rawMeta?.agentName || "Axioma Pro";
+        const agentId = rawMeta?.agent_id || rawMeta?.agentId || "axiova-pro";
+        const agentName = rawMeta?.agent_name || rawMeta?.agentName || "Axiova Pro";
         const { error: upErr } = await adminClient
           .from("messages")
           .update({ agent_id: agentId, agent_name: agentName })

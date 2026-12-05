@@ -158,7 +158,7 @@ function buildTranslatorSystemInstruction(type: "image" | "video"): string {
       ? "\n- For video: preserve all requested motion, actions, and camera movement literally; strictly NO spoken dialogue, captions, or subtitles."
       : "";
 
-  return `You are a literal, ultra-precise visual prompt translator for Axioma's ${mediaLabel} generator.
+  return `You are a literal, ultra-precise visual prompt translator for Axiova's ${mediaLabel} generator.
 Your ONLY job is to translate the user's request into ONE single, clean English visual prompt paragraph with 100% strict fidelity.
 
 STRICT RULES:

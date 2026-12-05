@@ -9,7 +9,7 @@ const TEST_USER_B = `test-user-att-b-${randomUUID()}`;
 const NEW_CHAT_ID = randomUUID();
 
 async function run() {
-  console.log("=== Axioma Full Attachment & Multimodal Test Suite ===");
+  console.log("=== Axiova Full Attachment & Multimodal Test Suite ===");
   console.log("User A:", TEST_USER_A);
   console.log("User B:", TEST_USER_B);
   console.log("New Chat ID:", NEW_CHAT_ID);
@@ -113,7 +113,7 @@ async function run() {
     .send({
       chat_id: NEW_CHAT_ID,
       content: "Gambar apa ini? Jawab dalam satu kata singkat.",
-      agent_id: "axioma-omni",
+      agent_id: "axiova-omni",
       attachment_ids: [uploadedAtt.id],
       stream: false,
     });

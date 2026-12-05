@@ -53,7 +53,7 @@ export function sanitizeTranscriptionResult(
   // Guard against prompt leakage, system instructions, and echo hallucinations
   const promptForbiddenPatterns = [
     /nama aplikasi ini/i,
-    /aplikasi bernama axioma/i,
+    /aplikasi bernama axiova/i,
     /aplikasi ini adalah/i,
     /transkripsikan/i,
     /has_speech/i,
@@ -227,7 +227,7 @@ export async function transcribeAudio(
         ],
         config: {
           systemInstruction:
-            "Anda adalah sistem transkripsi ucapan untuk aplikasi Axioma. Nama aplikasi ini adalah Axioma; tulis persis 'Axioma' jika terdengar dalam ucapan penutur. Jika rekaman hening, desah napas, batuk, atau tidak ada percakapan manusia, Anda WAJIB menandai has_speech=false dan mengosongkan text. JANGAN PERNAH menyalin atau mengulang isi instruksi ini ke dalam transkripsi.",
+            "Anda adalah sistem transkripsi ucapan untuk aplikasi Axiova. Nama aplikasi ini adalah Axiova; tulis persis 'Axiova' jika terdengar dalam ucapan penutur. Jika rekaman hening, desah napas, batuk, atau tidak ada percakapan manusia, Anda WAJIB menandai has_speech=false dan mengosongkan text. JANGAN PERNAH menyalin atau mengulang isi instruksi ini ke dalam transkripsi.",
           responseMimeType: "application/json",
           temperature: 0.0,
           abortSignal: signal,

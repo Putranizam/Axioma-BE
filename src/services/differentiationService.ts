@@ -4,12 +4,13 @@ import {
   LanguageCode,
 } from "../utils/promptBuilder";
 
-export interface AxiomaLensResult {
+export interface AxiovaLensResult {
   topic: string;
   pros: string[];
   cons: string[];
   blindspots: string[];
-  axioma: string;
+  conclusion: string;
+  axiova: string;
 }
 
 export type EditSelectionAction =
@@ -156,7 +157,7 @@ function safeExtractJsonObject(rawText: string): Record<string, unknown> | null 
 }
 
 // ---------------------------------------------------------------------------
-// 1. AXIOMA LENS (2-Sided Critical Analysis)
+// 1. AXIOVA LENS (2-Sided Critical Analysis)
 // ---------------------------------------------------------------------------
 export function buildLensPrompt(params: {
   topic: string;
@@ -165,7 +166,7 @@ export function buildLensPrompt(params: {
 }): string {
   const langDirective = describeLanguage(params.language);
   const lines = [
-    "Kamu adalah Axioma Lens, analis objektif 2 sisi yang tajam, jernih, dan tidak asal setuju.",
+    "Kamu adalah Axiova Lens, analis objektif 2 sisi yang tajam, jernih, dan tidak asal setuju.",
     "Analisis topik/ide/dilema berikut secara seimbang untuk membantu pengguna mengambil keputusan matang.",
     `BAHASA KELUARAN: ${langDirective}.`,
     "",
@@ -180,7 +181,7 @@ export function buildLensPrompt(params: {
     "",
     "ATURAN KETAT:",
     "1. Kembalikan HANYA JSON valid tanpa markdown code fence dan tanpa teks tambahan.",
-    "2. Sajikan 3 poin `pros` (peluang/kelebihan), 3 poin `cons` (celah/risiko/kelemahan), 1-2 `blindspots` (asumsi tersembunyi yang perlu diuji), dan 1 kalimat `axioma` (kesimpulan objektif yang tegas dan jernih).",
+    "2. Sajikan 3 poin `pros` (peluang/kelebihan), 3 poin `cons` (celah/risiko/kelemahan), 1-2 `blindspots` (asumsi tersembunyi yang perlu diuji), dan 1 kalimat `conclusion` (kesimpulan objektif yang tegas dan jernih).",
     "3. Setiap poin harus padat, konkret, dan langsung ke inti.",
     "",
     "FORMAT JSON WAJIB:",
@@ -189,31 +190,35 @@ export function buildLensPrompt(params: {
     '  "pros": ["Poin peluang/kelebihan 1", "Poin peluang/kelebihan 2", "Poin peluang/kelebihan 3"],',
     '  "cons": ["Poin celah/risiko/kelemahan 1", "Poin celah/risiko/kelemahan 2", "Poin celah/risiko/kelemahan 3"],',
     '  "blindspots": ["Asumsi tersembunyi 1", "Asumsi tersembunyi 2"],',
-    '  "axioma": "1 kalimat kesimpulan objektif yang tegas dan jernih"',
+    '  "conclusion": "1 kalimat kesimpulan objektif yang tegas dan jernih"',
     "}"
   );
 
   return lines.join("\n");
 }
 
-export function parseLensJson(rawText: string, fallbackTopic: string): AxiomaLensResult {
+export function parseLensJson(rawText: string, fallbackTopic: string): AxiovaLensResult {
   const parsed = safeExtractJsonObject(rawText);
   if (!parsed) {
+    const fallbackConclusion = cleanString(rawText.replace(/```(?:json)?/gi, ""), 350, "");
     return {
       topic: cleanString(fallbackTopic, 140, "Analisis Topik"),
       pros: [],
       cons: [],
       blindspots: [],
-      axioma: cleanString(rawText.replace(/```(?:json)?/gi, ""), 350, ""),
+      conclusion: fallbackConclusion,
+      axiova: fallbackConclusion,
     };
   }
 
+  const conclusionText = cleanString(parsed.conclusion ?? parsed.axiova, 400, "");
   return {
     topic: cleanString(parsed.topic, 180, cleanString(fallbackTopic, 140, "Analisis Topik")),
     pros: cleanStringArray(parsed.pros, 5, 280),
     cons: cleanStringArray(parsed.cons, 5, 280),
     blindspots: cleanStringArray(parsed.blindspots, 3, 280),
-    axioma: cleanString(parsed.axioma, 400, ""),
+    conclusion: conclusionText,
+    axiova: conclusionText,
   };
 }
 
@@ -226,7 +231,7 @@ export function buildEditSelectionPrompt(params: {
   fullContext?: string;
 }): string {
   const lines = [
-    "Kamu adalah editor teks presisi di Axioma.",
+    "Kamu adalah editor teks presisi di Axiova.",
     "Revisi HANYA potongan teks target (`selectedText`) sesuai aksi yang diminta.",
     `AKSI REVISI: ${EDIT_ACTION_INSTRUCTIONS[params.action]}`,
     "",
@@ -284,7 +289,7 @@ export function buildReplyAssistantPrompt(params: {
   const roleDesc = SENDER_ROLE_DESCRIPTIONS[params.senderRole];
 
   const lines = [
-    "Kamu adalah Axioma Reply Assistant, ahli komunikasi & unggah-ungguh chat WhatsApp Indonesia.",
+    "Kamu adalah Axiova Reply Assistant, ahli komunikasi & unggah-ungguh chat WhatsApp Indonesia.",
     "Baca pesan masuk berikut, deteksi nada/maksudnya dalam 1 kalimat, lalu siapkan TEPAT 3 opsi balasan siap tempel ke WhatsApp (tanpa markdown rumit, natural, langsung pakai).",
     "",
     `PENGIRIM PESAN (LAWAN BICARA): ${roleDesc}`,
