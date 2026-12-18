@@ -178,7 +178,7 @@ import {
 } from "./services/ecosystemService";
 
 const app = express();
-const PORT = process.env.PORT || 8000;
+const PORT = Number(process.env.PORT) || 8000;
 const IS_PRODUCTION = process.env.NODE_ENV === "production";
 
 // Disable Express fingerprint header & enable Helmet security headers (#6)
@@ -1196,7 +1196,6 @@ async function probeDatabaseSchema(): Promise<void> {
     // Will auto-detect on first query if startup probe fails
   }
 }
-void probeDatabaseSchema();
 
 // 5. Types
 interface SendMessageRequest {
@@ -9029,7 +9028,13 @@ if (process.env.NODE_ENV !== "test") {
     orphanInterval.unref();
   }, 30000).unref();
 
-  app.listen(PORT, () => {
-    console.log(`[Axiova Backend] Server listening on port ${PORT}`);
+  const server = app.listen(PORT, "0.0.0.0", () => {
+    console.log(`[Axiova Backend] Server listening on 0.0.0.0:${PORT}`);
+    // Run schema probe non-blocking after the port is open so cold-start /health responds immediately
+    void probeDatabaseSchema();
   });
+
+  // Render reverse-proxy keep-alive timeouts to prevent intermittent 502/503 disconnects
+  server.keepAliveTimeout = 120000;
+  server.headersTimeout = 125000;
 }
