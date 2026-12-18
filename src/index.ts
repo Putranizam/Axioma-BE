@@ -2595,10 +2595,25 @@ app.get("/", (_req: Request, res: Response) => {
   });
 });
 
-app.get("/health", handleHealthCheck);
-// Lightweight warmup endpoint: returns { ok: true } instantly without DB access (#1)
+// Lightweight health endpoint for cold-start warmup & uptime probes:
+// Returns HTTP 200 immediately without DB queries or LLM calls.
+app.get("/health", (_req: Request, res: Response) => {
+  return res.status(200).json({
+    status: "ok",
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// Deep health check with live database connectivity probe (separated from /health so warmup stays instant)
+app.get("/health/deep", handleHealthCheck);
+
+// Lightweight warmup alias kept for backward compatibility (no DB or LLM calls)
 app.get("/api/health", (_req: Request, res: Response) => {
-  return res.status(200).json({ ok: true });
+  return res.status(200).json({
+    status: "ok",
+    ok: true,
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // 3-Tier Account & Daily Quota Status Handler: GET /api/me & GET /api/quota
@@ -7708,6 +7723,9 @@ app.post(
       stageTimings.decisionCount = decisionCount;
       stageTimings.estimatedInputChars = estimatedInputChars;
       log.info(`TIMINGS ${JSON.stringify(stageTimings)}`);
+      log.info(
+        `[CHAT_DURATION] total_ms=${latencyMs} first_llm_ms=${stageTimings.ai_first_chunk_ms ?? "n/a"} model=${modelUsed || routedModel.selectedModel}`
+      );
       recordFeatureMetric({
         feature: "chat_message",
         model: modelUsed || routedModel.selectedModel,
